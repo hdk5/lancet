@@ -77,7 +77,8 @@ pub fn install_dir(
 
 /// Checks that the folder from [`install_dir`] may be used for `server`:
 /// none of its metadata may name another server, and a folder without an install
-/// (`state` is `None`) must be empty apart from the ignored files. `why` says where the server
+/// (`state` is `None`) must be empty apart from the ignored files and lancet's own executable,
+/// so lancet can install next to itself (`--path .`). `why` says where the server
 /// came from. With `usage`, when `--server` or `--path` was given, a mismatch is a
 /// [`UsageError`].
 pub fn check_folder(
@@ -107,7 +108,8 @@ pub fn check_folder(
             false => anyhow!(message),
         });
     }
-    if state.is_none() && !is_empty_dir(dir)? {
+    let exe = std::env::current_exe().ok();
+    if state.is_none() && !is_empty_dir(dir, exe.as_deref())? {
         bail!(
             "{} holds other files and no {tag} install; choose another folder with --path",
             dir.display()
@@ -116,16 +118,19 @@ pub fn check_folder(
     Ok(())
 }
 
-/// Whether `dir` is missing or holds nothing but the ignored files.
-fn is_empty_dir(dir: &Path) -> Result<bool> {
+/// Whether `dir` is missing or holds nothing but the ignored files and the executable `exe`.
+fn is_empty_dir(dir: &Path, exe: Option<&Path>) -> Result<bool> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(e).with_context(|| format!("can't read {}", dir.display())),
     };
+    let exe = exe.and_then(|exe| fs::canonicalize(exe).ok());
     for entry in entries {
-        let name = entry?.file_name().to_string_lossy().to_lowercase();
-        if !IGNORED_FILES.contains(&name.as_str()) {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let is_exe = || exe.is_some() && fs::canonicalize(entry.path()).ok() == exe;
+        if !IGNORED_FILES.contains(&name.as_str()) && !is_exe() {
             return Ok(false);
         }
     }
@@ -163,6 +168,14 @@ mod tests {
         }
         assert_eq!(dir(Some(&target), en), (target.clone(), None));
         check_folder(&target, None, en, "", true).unwrap();
+        // ... and apart from lancet itself, so it can install next to itself.
+        let exe = target.join("lancet.exe");
+        fs::write(&exe, "").unwrap();
+        assert!(is_empty_dir(&target, Some(&exe)).unwrap());
+        assert!(is_empty_dir(&target, Some(&target.join(".").join("lancet.exe"))).unwrap());
+        assert!(!is_empty_dir(&target, Some(&cwd.join("lancet.exe"))).unwrap());
+        assert!(!is_empty_dir(&target, None).unwrap());
+        fs::remove_file(&exe).unwrap();
         fs::write(target.join("other.txt"), "").unwrap();
         let err = check_folder(&target, None, en, "", true).unwrap_err();
         assert!(err.to_string().contains("holds other files"), "{err:#}");
