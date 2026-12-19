@@ -6,7 +6,7 @@ lancet is an unofficial tool, not made or endorsed by Yostar or Hypergryph.
 
 ## Getting it
 
-Download from the Releases page:
+Download from the [Releases page](https://github.com/hdk5/lancet/releases/latest):
 
 - **Windows:** `lancet-windows-x86_64.exe`. It's a single file with nothing to install.
 - **Linux:** `lancet-linux-x86_64`. It's a single static executable that runs on any distribution. Set its executable flag after downloading:
@@ -15,6 +15,8 @@ Download from the Releases page:
   ```
 
 `SHA256SUMS` lists the checksums of both downloads.
+
+Development builds, made from every commit to `master`, are on the [CI page](https://github.com/hdk5/lancet/actions/workflows/ci.yml?query=branch%3Amaster): open a run and download its files under "Artifacts". They carry the same names as the release files, but have no checksums, need a GitHub login, and expire after 90 days.
 
 The examples below call it `lancet.exe` on Windows and `lancet` on Linux: rename the download to match, or use its full name in them.
 
