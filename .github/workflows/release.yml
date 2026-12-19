@@ -1,0 +1,113 @@
+# Pushing a tag such as v0.1.0 builds the Windows and Linux executables and attaches them to a
+# draft release, to be reviewed and published by hand. The tag must match Cargo.toml's version.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned to a commit; the job that writes the release uses only GitHub's own. The
+# builds reuse CI's caches without saving their own.
+
+jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml"
+            exit 1
+          fi
+
+  windows:
+    name: Windows
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows
+          save-if: false
+      - name: Test
+        run: cargo test
+      - name: Build
+        run: cargo build --release
+      - name: Name it
+        shell: bash
+        run: cp target/release/lancet.exe lancet-windows-x86_64.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: lancet-windows-x86_64.exe
+          archive: false
+          if-no-files-found: error
+
+  linux:
+    name: Linux
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install OpenSSL headers and musl
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config musl-tools
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux
+          save-if: false
+      - name: Test
+        run: cargo test
+      - name: Build
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Check that it's static
+        run: .github/check-static.sh target/x86_64-unknown-linux-musl/release/lancet
+      - name: Name it
+        run: cp target/x86_64-unknown-linux-musl/release/lancet lancet-linux-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: lancet-linux-x86_64
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: Create the draft release
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # An artifact uploaded unzipped is downloaded by its file's name.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lancet-windows-x86_64.exe
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lancet-linux-x86_64
+          path: dist
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          files="lancet-windows-x86_64.exe lancet-linux-x86_64"
+          sha256sum $files > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" $files SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "lancet $GITHUB_REF_NAME" --generate-notes

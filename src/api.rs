@@ -1,0 +1,252 @@
+//! The launcher API: signed requests and what they return.
+
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use md5::{Digest, Md5};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+use crate::report::Report;
+use crate::server::Server;
+
+/// The salt the official launcher signs API requests with.
+const SALT: &str = "DE7108E9B2842FD460F4777702727869";
+
+/// The official launcher's version sent in signed requests when its update feed can't be read.
+const FALLBACK_LAUNCHER_VERSION: &str = "1.8.1";
+
+/// The official launcher's current version, once read from its update feed.
+static LAUNCHER_VERSION: OnceLock<String> = OnceLock::new();
+
+/// What the official launcher sends: its requests go through axios 1.5.0 in Node.
+const USER_AGENT: &str = "axios/1.5.0";
+
+#[derive(Deserialize)]
+struct ApiResponse<T> {
+    code: i64,
+    #[serde(default)]
+    msg: String,
+    data: Option<T>,
+}
+
+#[derive(Deserialize)]
+pub struct GameConfig {
+    pub game_latest_version: String,
+    pub game_latest_file_path: String,
+    pub game_start_exe_name: String,
+    #[serde(default)]
+    pub game_start_params: Vec<String>,
+    #[serde(default)]
+    pub game_uninstall_script: String,
+}
+
+#[derive(Deserialize)]
+pub struct Cdn {
+    pub primary_cdn: String,
+    pub back_up_cdn: String,
+}
+
+#[derive(Deserialize)]
+struct ManifestUrl {
+    url: String,
+}
+
+#[derive(Deserialize)]
+pub struct Manifest {
+    pub source: String,
+    pub file: Vec<FileEntry>,
+}
+
+/// What's needed to download a version: the CDN hosts and its file list.
+pub struct Release {
+    pub cdn: Cdn,
+    pub manifest: Manifest,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct FileEntry {
+    pub path: String,
+    pub hash: String,
+    pub size: String,
+}
+
+/// The CDN hosts and the file list of the version in `game`.
+pub fn fetch_manifest(client: &ureq::Agent, server: Server, game: &GameConfig) -> Result<Release> {
+    let cdn: Cdn = api_get(client, server, "/api/launcher/advanced/game/download/cdn")?;
+    let manifest = fetch_file_list(
+        client,
+        server,
+        &game.game_latest_version,
+        &game.game_latest_file_path,
+    )?;
+    Ok(Release { cdn, manifest })
+}
+
+/// The file list of a version, given by its version and `basis` (`game_latest_file_path`).
+pub fn fetch_file_list(
+    client: &ureq::Agent,
+    server: Server,
+    version: &str,
+    basis: &str,
+) -> Result<Manifest> {
+    let manifest_url: ManifestUrl = api_get(
+        client,
+        server,
+        &format!("/api/launcher/game/config/json?version={version}&file_path={basis}"),
+    )?;
+    Ok(client
+        .get(&manifest_url.url)
+        .call()?
+        .body_mut()
+        .read_json()?)
+}
+
+/// The HTTP client for the API and the CDNs: no limit on a whole request,
+/// since large files take minutes, but 15 seconds to connect, and an attempt fails when no
+/// data arrives for 30 seconds. TLS goes through the system: SChannel and its certificate store
+/// on Windows, OpenSSL and the system's CA certificates on Linux.
+/// Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+pub fn client() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent(USER_AGENT)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
+/// GET an API endpoint and unwrap its `{code, msg, data}` envelope.
+pub fn api_get<T: DeserializeOwned>(client: &ureq::Agent, server: Server, path: &str) -> Result<T> {
+    let url = format!("{}{path}", server.api());
+    let response: ApiResponse<T> = client
+        .get(&url)
+        .header(
+            "Authorization",
+            auth_header(server.tag(), launcher_version(), unix_time()),
+        )
+        .call()?
+        .body_mut()
+        .read_json()
+        .with_context(|| format!("unexpected response from {url}"))?;
+    if response.code != 200 {
+        bail!("{url}: server error {}: {}", response.code, response.msg);
+    }
+    response
+        .data
+        .with_context(|| format!("{url}: response has no data"))
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Reads the official launcher's current version from its update feed for `server`, to send
+/// in signed requests as the official launcher does. If the feed can't be
+/// read, requests carry `FALLBACK_LAUNCHER_VERSION`.
+pub fn read_launcher_version(client: &ureq::Agent, server: Server, report: &dyn Report) {
+    let url = server.launcher_feed();
+    let version = client
+        .get(url)
+        .call()
+        .and_then(|mut response| response.body_mut().read_to_string())
+        .map_err(anyhow::Error::from)
+        .and_then(|feed| feed_version(&feed).context("no version in it"));
+    match version {
+        Ok(version) => {
+            report.detail(&format!("Official launcher version {version}, from {url}"));
+            let _ = LAUNCHER_VERSION.set(version);
+        }
+        Err(e) => report.detail(&format!(
+            "Couldn't read {url}, so sending launcher version {FALLBACK_LAUNCHER_VERSION}: {e:#}"
+        )),
+    }
+}
+
+/// The `version:` line of a `latest.yml` feed, if it looks like a version: it goes into the
+/// signed JSON header unescaped.
+fn feed_version(feed: &str) -> Option<String> {
+    let value = feed
+        .lines()
+        .find_map(|line| line.strip_prefix("version:"))?;
+    let value = value.trim().trim_matches(['"', '\'']);
+    let ok = !value.is_empty()
+        && value.len() <= 32
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+    ok.then(|| value.to_string())
+}
+
+fn launcher_version() -> &'static str {
+    LAUNCHER_VERSION
+        .get()
+        .map_or(FALLBACK_LAUNCHER_VERSION, String::as_str)
+}
+
+/// The signed `Authorization` header. All requests are GETs, so the signed body is empty.
+fn auth_header(tag: &str, version: &str, time: u64) -> String {
+    let head = format!(r#"{{"game_tag":"{tag}","time":{time},"version":"{version}"}}"#);
+    let sign: String = Md5::digest(format!("{head}{SALT}"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(r#"{{"head":{head},"sign":"{sign}"}}"#)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_header_matches_reference() {
+        // Reference computed independently of lancet, from the official launcher's algorithm.
+        assert_eq!(
+            auth_header("Arknights_EN", "1.8.1", 1_800_000_000),
+            r#"{"head":{"game_tag":"Arknights_EN","time":1800000000,"version":"1.8.1"},"sign":"3ab7ed77c77917ded089a8cec0143aad"}"#
+        );
+    }
+
+    #[test]
+    fn launcher_feed_version() {
+        let feed = "version: 1.8.1\nfiles:\n  - url: x-1.8.1-setup.exe\n    version: 9\n";
+        assert_eq!(feed_version(feed).as_deref(), Some("1.8.1"));
+        assert_eq!(
+            feed_version("version: '2.0.0-beta'\n").as_deref(),
+            Some("2.0.0-beta")
+        );
+        for bad in ["", "files: []", "version:", "version: 1\"2", "version: a b"] {
+            assert_eq!(feed_version(bad), None, "{bad:?}");
+        }
+    }
+
+    /// Reads each server's real feed. Runs only when `LANCET_LIVE_TESTS` is set.
+    #[test]
+    fn live_launcher_feed() {
+        if std::env::var_os("LANCET_LIVE_TESTS").is_none() {
+            return;
+        }
+        let client = client();
+        for server in Server::ALL {
+            let feed = client
+                .get(server.launcher_feed())
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap();
+            assert!(feed_version(&feed).is_some(), "{}: {feed}", server.name());
+        }
+    }
+}

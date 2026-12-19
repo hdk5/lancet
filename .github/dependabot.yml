@@ -1,0 +1,7 @@
+# Proposes updates to the actions the workflows use, including the ones pinned to a commit.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

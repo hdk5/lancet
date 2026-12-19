@@ -1,0 +1,407 @@
+//! The official launcher's metadata files in the install folder.
+//! Writing them the same way lets the official launcher recognize an install made by lancet.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use base64::Engine;
+use md5::{Digest, Md5};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::api::{FileEntry, GameConfig};
+
+pub const MANIFEST_FILE: &str = "manifest.json";
+pub const CONFIG_FILE: &str = "game-launcher-config.json";
+
+/// `manifest.json`, as written. Fields in the order the official launcher writes them: `vc`
+/// depends on it.
+#[derive(Serialize)]
+struct Manifest<'a> {
+    name: &'a str,
+    version: &'a str,
+    basis: &'a str,
+    vc: String,
+    files: Vec<ManifestEntry>,
+}
+
+/// One file of `manifest.json`.
+#[derive(Serialize, Deserialize)]
+struct ManifestEntry {
+    path: String,
+    hash: String,
+    size: String,
+    #[serde(default)]
+    vc: String,
+}
+
+/// `game-launcher-config.json`.
+#[derive(Serialize, Deserialize)]
+struct Config {
+    tag: String,
+    name: String,
+    params: Vec<String>,
+    version: String,
+    #[serde(rename = "gameUninstallScript")]
+    game_uninstall_script: String,
+    #[serde(default)]
+    vc: String,
+}
+
+/// `manifest.json`: version info plus the server's file list as received, duplicates included.
+pub fn write_manifest(dir: &Path, tag: &str, game: &GameConfig, files: &[FileEntry]) -> Result<()> {
+    let files = files
+        .iter()
+        .map(|f| {
+            let mut entry = ManifestEntry {
+                path: f.path.clone(),
+                hash: f.hash.clone(),
+                size: f.size.clone(),
+                vc: String::new(),
+            };
+            entry.vc = vc_of(&entry, &[]);
+            entry
+        })
+        .collect();
+    let mut manifest = Manifest {
+        name: tag,
+        version: &game.game_latest_version,
+        basis: &game.game_latest_file_path,
+        vc: String::new(),
+        files,
+    };
+    manifest.vc = vc_of(&manifest, &["files"]);
+    write_json(&dir.join(MANIFEST_FILE), &manifest)
+}
+
+/// `game-launcher-config.json`: what to start and which version is installed.
+pub fn write_config(dir: &Path, tag: &str, game: &GameConfig) -> Result<()> {
+    let mut config = Config {
+        tag: tag.into(),
+        name: game.game_start_exe_name.clone(),
+        params: game.game_start_params.clone(),
+        version: game.game_latest_version.clone(),
+        game_uninstall_script: game.game_uninstall_script.clone(),
+        vc: String::new(),
+    };
+    config.vc = vc_of(&config, &[]);
+    write_json(&dir.join(CONFIG_FILE), &config)
+}
+
+/// The state of an install, in the order to prefer them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum State {
+    /// A `game-launcher-config.json` with a valid `vc`.
+    Complete,
+    /// No such config, but the metadata still names the server, even with a bad `vc`: a new
+    /// install that was interrupted, or a damaged install.
+    Incomplete,
+}
+
+/// The state of the install of `tag` in `dir`, if there's one.
+pub fn state(dir: &Path, tag: &str) -> Option<State> {
+    if installed(dir, tag).is_some() {
+        Some(State::Complete)
+    } else if tags_named(dir).iter().any(|t| t == tag) {
+        Some(State::Incomplete)
+    } else {
+        None
+    }
+}
+
+/// Every game tag the metadata in `dir` names, read even when a `vc` is bad: the config's
+/// `tag` and the `name` in `manifest.json`.
+pub fn tags_named(dir: &Path) -> Vec<String> {
+    let mut tags = Vec::new();
+    for (file, key) in [(CONFIG_FILE, "tag"), (MANIFEST_FILE, "name")] {
+        let tag = read_object(&dir.join(file)).and_then(|mut object| match object.remove(key) {
+            Some(Value::String(tag)) if !tag.is_empty() => Some(tag),
+            _ => None,
+        });
+        if let Some(tag) = tag.filter(|t| !tags.contains(t)) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+/// What `game-launcher-config.json` says about a complete install.
+pub struct Installed {
+    pub version: String,
+    /// The executable's name, with or without `.exe`.
+    pub exe: String,
+    pub params: Vec<String>,
+}
+
+/// The install in `dir`, if it holds a complete install of `tag`: a `game-launcher-config.json`
+/// with that tag and a valid `vc`.
+pub fn installed(dir: &Path, tag: &str) -> Option<Installed> {
+    let object = read_object(&dir.join(CONFIG_FILE))?;
+    if !vc_ok(&object, &[]) {
+        return None;
+    }
+    let config: Config = serde_json::from_value(Value::Object(object)).ok()?;
+    (config.tag == tag).then_some(Installed {
+        version: config.version,
+        exe: config.name,
+        params: config.params,
+    })
+}
+
+/// The `version` and `basis` in the local `manifest.json`, if its header's `vc` is valid.
+pub fn manifest_header(dir: &Path) -> Option<(String, String)> {
+    let mut manifest = read_object(&dir.join(MANIFEST_FILE))?;
+    if !vc_ok(&manifest, &["files"]) {
+        return None;
+    }
+    match (manifest.remove("version"), manifest.remove("basis")) {
+        (Some(Value::String(version)), Some(Value::String(basis))) => Some((version, basis)),
+        _ => None,
+    }
+}
+
+/// The file list of the local `manifest.json`: the entries with a valid `vc`, even if the
+/// header's `vc` is bad, like the official launcher. Empty if there's no usable manifest.
+pub fn old_files(dir: &Path) -> Vec<FileEntry> {
+    let Some(mut manifest) = read_object(&dir.join(MANIFEST_FILE)) else {
+        return Vec::new();
+    };
+    let Some(Value::Array(files)) = manifest.remove("files") else {
+        return Vec::new();
+    };
+    files
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Value::Object(entry) if vc_ok(&entry, &[]) => {
+                serde_json::from_value::<ManifestEntry>(Value::Object(entry)).ok()
+            }
+            _ => None,
+        })
+        .map(|e| FileEntry {
+            path: e.path,
+            hash: e.hash,
+            size: e.size,
+        })
+        .collect()
+}
+
+/// The official launcher's `vc` checksum:
+/// `base64(md5(Object.values(obj).join(";")))`, over every key but `vc` and `skip`, in the
+/// object's own key order, with values turned into text as JavaScript's `join` does.
+fn vc_of_object(object: &Map<String, Value>, skip: &[&str]) -> String {
+    let values: Vec<String> = object
+        .iter()
+        .filter(|(key, _)| *key != "vc" && !skip.contains(&key.as_str()))
+        .map(|(_, value)| join_text(value))
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(Md5::digest(values.join(";")))
+}
+
+/// The `vc` of a struct about to be written: its fields in declaration order.
+fn vc_of(value: &impl Serialize, skip: &[&str]) -> String {
+    match serde_json::to_value(value) {
+        Ok(Value::Object(object)) => vc_of_object(&object, skip),
+        _ => unreachable!("metadata structs serialize to objects"),
+    }
+}
+
+/// Whether an object read from a file has a `vc` matching its other values.
+fn vc_ok(object: &Map<String, Value>, skip: &[&str]) -> bool {
+    object
+        .get("vc")
+        .and_then(Value::as_str)
+        .is_some_and(|vc| vc == vc_of_object(object, skip))
+}
+
+/// A value as JavaScript's `Array.prototype.join` turns it into text: `null` becomes `""`,
+/// arrays their elements joined by `,` (nested arrays the same way), objects `[object Object]`.
+fn join_text(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => match n.as_f64() {
+            // JavaScript has no integer type: 1.0 is written 1.
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
+            _ => n.to_string(),
+        },
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(join_text).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// A JSON object as written, its keys in file order: `vc` depends on that order, so this is
+/// the one place a typed struct won't do.
+fn read_object(path: &Path) -> Option<Map<String, Value>> {
+    match read_json(path)? {
+        Value::Object(object) => Some(object),
+        _ => None,
+    }
+}
+
+/// Two-space indented, like the official launcher's `JSON.stringify(data, null, 2)`. Written
+/// atomically: to a temporary file in the same folder, flushed to disk, then
+/// renamed over `path`, so `path` is always either the old file or the new one. The temporary
+/// file is `<path>.tmp`, as the official launcher names its own; the two never run at once.
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let text = serde_json::to_string_pretty(value)?;
+    let tmp = crate::download::tmp_path(path);
+    let write = || -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
+    write().with_context(|| format!("can't write {}", tmp.display()))?;
+    crate::commit::replace(&tmp, path).with_context(|| format!("can't write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use serde_json::json;
+
+    /// Expected `vc` values come from a real install written by the official launcher.
+    #[test]
+    fn matches_official_files() {
+        let dir = std::env::temp_dir().join(format!("lancet-metadata-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let game = crate::test_util::test_game();
+        let files = [FileEntry {
+            path: "//Arknights.exe".into(),
+            hash: "7513237676524996302".into(),
+            size: "675304".into(),
+        }];
+
+        write_manifest(&dir, "Arknights_EN", &game, &files).unwrap();
+        let text = fs::read_to_string(dir.join(MANIFEST_FILE)).unwrap();
+        assert!(
+            text.contains(r#""vc": "Q6IZA1v9f0KD05RV+cgCfw==""#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""vc": "uW+ntTEEk9pZrvSg2s/25A==""#),
+            "{text}"
+        );
+        let old = old_files(&dir);
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].hash, "7513237676524996302");
+        let (version, basis) = manifest_header(&dir).unwrap();
+        assert_eq!(
+            (version, basis),
+            (
+                game.game_latest_version.clone(),
+                game.game_latest_file_path.clone()
+            )
+        );
+
+        // Only the entries matter: written back without the header, they're still read. An entry
+        // with a bad vc is left out.
+        let entry = json!({"path": "//Arknights.exe", "hash": "7513237676524996302",
+            "size": "675304", "vc": "uW+ntTEEk9pZrvSg2s/25A=="});
+        write_json(&dir.join(MANIFEST_FILE), &json!({"files": [entry]})).unwrap();
+        assert_eq!(old_files(&dir).len(), 1);
+        assert_eq!(manifest_header(&dir), None);
+        // A header with a bad vc doesn't count either.
+        let header = json!({"name": "Arknights_EN", "version": "1", "basis": "b",
+            "vc": "Q6IZA1v9f0KD05RV+cgCfw==", "files": [entry]});
+        write_json(&dir.join(MANIFEST_FILE), &header).unwrap();
+        assert_eq!(manifest_header(&dir), None);
+        assert_eq!(old_files(&dir).len(), 1);
+        let bad = json!({"path": "//Arknights.exe", "hash": "7513237676524996302",
+            "size": "1", "vc": "uW+ntTEEk9pZrvSg2s/25A=="});
+        write_json(&dir.join(MANIFEST_FILE), &json!({"files": [bad]})).unwrap();
+        assert!(old_files(&dir).is_empty());
+
+        write_config(&dir, "Arknights_EN", &game).unwrap();
+        let text = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(
+            text.contains(r#""vc": "C4wYaAkhlT8UqYaWoy/65Q==""#),
+            "{text}"
+        );
+        let installed = installed(&dir, "Arknights_EN").unwrap();
+        assert_eq!(installed.version, "043.0.0");
+        assert_eq!(installed.exe, "Arknights");
+        assert!(installed.params.is_empty());
+        assert_eq!(state(&dir, "Arknights_EN"), Some(State::Complete));
+        assert_eq!(state(&dir, "Arknights_JP"), None);
+
+        let tampered = text.replace("043.0.0", "044.0.0");
+        fs::write(dir.join(CONFIG_FILE), tampered).unwrap();
+        assert_eq!(
+            state(&dir, "Arknights_EN"),
+            Some(State::Incomplete),
+            "bad vc"
+        );
+
+        // Only manifest.json: a new install that was interrupted, or the official launcher
+        // deleted a bad config.
+        write_manifest(&dir, "Arknights_EN", &game, &files).unwrap();
+        fs::remove_file(dir.join(CONFIG_FILE)).unwrap();
+        assert_eq!(state(&dir, "Arknights_EN"), Some(State::Incomplete));
+        assert_eq!(state(&dir, "Arknights_JP"), None);
+        assert_eq!(tags_named(&dir), ["Arknights_EN"]);
+        fs::remove_file(dir.join(MANIFEST_FILE)).unwrap();
+        assert_eq!(state(&dir, "Arknights_EN"), None);
+        assert!(tags_named(&dir).is_empty());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The vc of `object` as written to a file, with `vc` added last.
+    fn with_vc(object: Value) -> Value {
+        let Value::Object(mut object) = object else {
+            unreachable!()
+        };
+        let vc = vc_of_object(&object, &[]);
+        object.insert("vc".into(), vc.into());
+        Value::Object(object)
+    }
+
+    #[test]
+    fn values_join_like_javascript() {
+        let object = json!({"a": null, "b": [1, null, [2, "x"]], "c": true, "d": 5.0, "e": {}});
+        let Value::Object(object) = object else {
+            unreachable!()
+        };
+        let expected = base64::engine::general_purpose::STANDARD
+            .encode(Md5::digest(";1,,2,x;true;5;[object Object]"));
+        assert_eq!(vc_of_object(&object, &[]), expected);
+    }
+
+    #[test]
+    fn config_checked_in_its_own_key_order() {
+        let dir = std::env::temp_dir().join(format!("lancet-vc-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CONFIG_FILE);
+
+        // An extra field the official launcher might add one day is part of the vc, not an error.
+        let extra = with_vc(
+            json!({"tag": "Arknights_EN", "name": "Arknights", "params": ["-a", "-b"],
+            "version": "043.0.0", "gameUninstallScript": "", "newField": "x"}),
+        );
+        write_json(&path, &extra).unwrap();
+        let found = installed(&dir, "Arknights_EN").unwrap();
+        assert_eq!(found.params, ["-a", "-b"]);
+
+        // Another key order: valid with the vc computed in that order ...
+        let reordered = with_vc(json!({"version": "043.0.0", "tag": "Arknights_EN",
+            "name": "Arknights", "params": [], "gameUninstallScript": ""}));
+        write_json(&path, &reordered).unwrap();
+        assert!(installed(&dir, "Arknights_EN").is_some());
+
+        // ... but not with the vc of the official order.
+        let mut wrong = reordered;
+        wrong["vc"] = "C4wYaAkhlT8UqYaWoy/65Q==".into();
+        write_json(&path, &wrong).unwrap();
+        assert!(installed(&dir, "Arknights_EN").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
