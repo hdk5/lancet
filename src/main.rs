@@ -43,7 +43,8 @@ struct Args {
     #[arg(
         long,
         global = true,
-        value_parser = PossibleValuesParser::new(["en", "jp", "kr"])
+        ignore_case = true,
+        value_parser = PossibleValuesParser::new(Server::ALL.map(Server::name))
             .map(|code| Server::from_code(&code).expect("a listed code")),
     )]
     server: Option<Server>,
@@ -137,6 +138,14 @@ mod tests {
         assert_eq!(
             server(&["lancet", "--server", "kr"]).unwrap(),
             Some(Server::KR)
+        );
+        assert_eq!(
+            server(&["lancet", "--server", "EN"]).unwrap(),
+            Some(Server::EN)
+        );
+        assert_eq!(
+            server(&["lancet", "--server=Jp"]).unwrap(),
+            Some(Server::JP)
         );
         assert!(server(&["lancet", "--server", "cn"]).is_err());
     }
