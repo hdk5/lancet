@@ -106,8 +106,8 @@ pub fn fetch_file_list(
 
 /// The HTTP client for the API and the CDNs: no limit on a whole request,
 /// since large files take minutes, but 15 seconds to connect, and an attempt fails when no
-/// data arrives for 30 seconds. TLS goes through the system: SChannel and its certificate store
-/// on Windows, OpenSSL and the system's CA certificates on Linux.
+/// data arrives for 30 seconds. TLS is rustls everywhere; the system checks certificates (the
+/// certificate store on Windows, the CA certificates on Linux), so trusted proxies keep working.
 /// Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
 pub fn client() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -116,7 +116,7 @@ pub fn client() -> ureq::Agent {
         .timeout_per_read(Some(Duration::from_secs(30)))
         .tls_config(
             TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
+                .provider(TlsProvider::Rustls)
                 .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )

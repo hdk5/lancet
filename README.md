@@ -168,14 +168,14 @@ With a recent stable Rust:
 cargo build --release
 ```
 
-On Windows this gives `target\release\lancet.exe`, which needs no extra build tools. On Linux, building needs OpenSSL's development files (`libssl-dev` and `pkg-config` on Debian and Ubuntu). For the static build that the releases use:
+This gives `target/release/lancet` (`lancet.exe` on Windows). It compiles the aws-lc crypto library, which needs a C compiler: the one Rust already uses on Windows, `gcc` or `clang` on Linux. For the static Linux build that the releases use:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-This compiles OpenSSL in, which needs `musl-tools`, `perl` and `make`.
+This needs musl's compiler wrapper, `musl-gcc` (`musl-tools` on Debian and Ubuntu, `musl` on Arch).
 
 ## License
 
