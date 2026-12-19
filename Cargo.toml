@@ -25,3 +25,11 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Glob
 # Linux system calls: free space, sessions.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
+
+# Release builds only: a smaller binary, at the cost of slower builds. lancet never catches
+# panics, and the OS releases its lock file on exit, so aborting on a panic loses nothing.
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
