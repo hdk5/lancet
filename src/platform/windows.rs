@@ -1,6 +1,7 @@
 //! The Windows APIs lancet uses.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -8,11 +9,15 @@ use std::process::{Command, Stdio};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    CloseHandle, ERROR_ELEVATION_REQUIRED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
 
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+};
 use windows_sys::Win32::System::Console::{
     GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -20,9 +25,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetExitCodeProcess, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// The user's locale name, such as `en-US` or `ja-JP`.
 pub fn user_locale() -> Option<String> {
@@ -59,6 +69,117 @@ pub fn detach(command: &mut Command) -> &mut Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+}
+
+/// Whether starting a program failed because its manifest asks for administrator rights, which
+/// starting it directly can't give it. The game does: [`start_elevated`] starts such a program.
+pub fn requires_elevation(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32)
+}
+
+/// Starts a program that asks for administrator rights as Explorer would: Windows shows its
+/// consent prompt, then starts it elevated, in `dir`. The official launcher runs elevated itself
+/// and starts the game through the shell. Declining the prompt is an error. The program doesn't
+/// share lancet's console, and inherits none of its handles.
+pub fn start_elevated(program: &OsStr, args: &[OsString], dir: &Path) -> io::Result<Process> {
+    let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+    let file = wide(program);
+    let params = wide(&command_line(args));
+    let dir = wide(dir.as_os_str());
+    // The shell may hand the work to extensions that use COM, so COM must be set up on this
+    // thread first. A second call, or one with another mode, is harmless and changes nothing.
+    // SAFETY: no reserved pointer; the result needs no matching call before lancet exits.
+    unsafe {
+        CoInitializeEx(
+            null_mut(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        lpDirectory: dir.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: `info` is set up as documented, and its strings outlive the call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Process(info.hProcess))
+}
+
+/// A program started by [`start_elevated`].
+pub struct Process(HANDLE);
+
+impl Process {
+    /// Its exit code, if it has exited.
+    pub fn try_wait(&mut self) -> io::Result<Option<u32>> {
+        // Without a handle, as when the shell passed the program on, there's nothing to watch.
+        if self.0.is_null() {
+            return Ok(None);
+        }
+        // SAFETY: a process handle of ours, open until drop; a timeout of 0 doesn't block.
+        if unsafe { WaitForSingleObject(self.0, 0) } != WAIT_OBJECT_0 {
+            return Ok(None);
+        }
+        let mut code = 0;
+        // SAFETY: as above; the call writes one u32.
+        if unsafe { GetExitCodeProcess(self.0, &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(code))
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: closing our own handle once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Joins arguments into one command line, quoted so that the program splits them back the way
+/// they were, by the rules of the C runtime and `CommandLineToArgvW`.
+fn command_line(args: &[OsString]) -> OsString {
+    let mut line: Vec<u16> = Vec::new();
+    for arg in args {
+        if !line.is_empty() {
+            line.push(u16::from(b' '));
+        }
+        let arg: Vec<u16> = arg.encode_wide().collect();
+        let special = |c: &u16| b" \t\"".map(u16::from).contains(c);
+        if !arg.is_empty() && !arg.iter().any(special) {
+            line.extend(arg);
+            continue;
+        }
+        line.push(u16::from(b'"'));
+        let backslash = u16::from(b'\\');
+        let mut backslashes = 0;
+        for c in arg {
+            if c == backslash {
+                backslashes += 1;
+                continue;
+            }
+            // Backslashes before a quote are doubled, and the quote escaped; others stay.
+            let n = if c == u16::from(b'"') {
+                backslashes * 2 + 1
+            } else {
+                backslashes
+            };
+            line.extend(std::iter::repeat_n(backslash, n));
+            line.push(c);
+            backslashes = 0;
+        }
+        // Backslashes before the closing quote are doubled too.
+        line.extend(std::iter::repeat_n(backslash, backslashes * 2));
+        line.push(u16::from(b'"'));
+    }
+    OsString::from_wide(&line)
 }
 
 /// Whether lancet is the only process using its console: then the window closes when lancet exits,
@@ -116,6 +237,40 @@ fn process_exe(pid: u32) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_lines() {
+        let line = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            command_line(&args).into_string().unwrap()
+        };
+        assert_eq!(line(&[]), "");
+        assert_eq!(line(&["-a", "b"]), "-a b");
+        assert_eq!(line(&["", "a b", "tab\tx"]), "\"\" \"a b\" \"tab\tx\"");
+        assert_eq!(line(&[r"C:\a\b"]), r"C:\a\b");
+        assert_eq!(line(&[r"C:\a b\"]), r#""C:\a b\\""#);
+        assert_eq!(line(&[r#"say "hi""#]), r#""say \"hi\"""#);
+        assert_eq!(line(&[r#"a\"b"#]), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn started_through_the_shell() {
+        // cmd.exe needs no administrator rights, so the shell starts it without a prompt.
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let args: Vec<OsString> = ["/c", "exit", "3"].map(OsString::from).into();
+        let mut process = start_elevated(cmd.as_os_str(), &args, &std::env::temp_dir()).unwrap();
+        let started = std::time::Instant::now();
+        let code = loop {
+            if let Some(code) = process.try_wait().unwrap() {
+                break code;
+            }
+            assert!(started.elapsed().as_secs() < 30, "cmd.exe didn't exit");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(code, 3);
+        assert!(requires_elevation(&io::Error::from_raw_os_error(740)));
+        assert!(!requires_elevation(&io::Error::from_raw_os_error(2)));
+    }
 
     #[test]
     fn locale_looks_like_one() {

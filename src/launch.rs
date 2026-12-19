@@ -1,6 +1,7 @@
 //! Starting the game.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,29 +48,62 @@ fn launch(
         .collect();
     report.info(&format!("Starting {}", shown.join(" ")));
     let program = argv.first().context("--commandline is empty")?;
-    let mut child = platform::detach(&mut std::process::Command::new(program))
+    let cant_start = || {
+        let hint = if cfg!(windows) || commandline.is_some() {
+            ""
+        } else {
+            "; to start it through Wine or Proton, use --commandline"
+        };
+        format!("can't start {}{hint}", program.to_string_lossy())
+    };
+    let spawned = platform::detach(&mut std::process::Command::new(program))
         .args(&argv[1..])
         .current_dir(dir)
-        .spawn()
-        .with_context(|| {
-            let hint = if cfg!(windows) || commandline.is_some() {
-                ""
-            } else {
-                "; to start it through Wine or Proton, use --commandline"
-            };
-            format!("can't start {}{hint}", program.to_string_lossy())
-        })?;
-    let started = Instant::now();
-    while started.elapsed() < LAUNCH_WAIT {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                bail!("{name} exited right away with {status}");
-            }
-            break;
+        .spawn();
+    let mut started = match spawned {
+        Ok(child) => Started::Child(child),
+        #[cfg(windows)]
+        Err(e) if platform::requires_elevation(&e) => {
+            report.info("It needs administrator rights: Windows will ask for them.");
+            let process = platform::start_elevated(program, &argv[1..], dir);
+            Started::Elevated(process.with_context(cant_start)?)
         }
-        thread::sleep(Duration::from_millis(100));
+        Err(e) => return Err(e).with_context(cant_start),
+    };
+    let since = Instant::now();
+    while since.elapsed() < LAUNCH_WAIT {
+        match started.exit()? {
+            Some(Err(status)) => bail!("{name} exited right away with {status}"),
+            Some(Ok(())) => break,
+            None => thread::sleep(Duration::from_millis(100)),
+        }
     }
     Ok(())
+}
+
+/// The started program, watched for an exit right away.
+enum Started {
+    Child(std::process::Child),
+    /// Started through the shell, for administrator rights.
+    #[cfg(windows)]
+    Elevated(platform::Process),
+}
+
+impl Started {
+    /// How it exited, if it has: fine, or with an error, described.
+    fn exit(&mut self) -> io::Result<Option<Result<(), String>>> {
+        Ok(match self {
+            Started::Child(child) => child
+                .try_wait()?
+                .map(|status| status.success().then_some(()).ok_or(status.to_string())),
+            #[cfg(windows)]
+            Started::Elevated(process) => process.try_wait()?.map(|code| {
+                (code == 0)
+                    .then_some(())
+                    .ok_or(format!("exit code: {code}"))
+            }),
+        })
+    }
 }
 
 /// The program to start and its arguments: the game's executable and params,
