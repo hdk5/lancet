@@ -194,8 +194,8 @@ fn update(
     Ok(())
 }
 
-/// The files of an update `plan` that will likely be downloaded, for the download size and the
-/// disk-space check; the plan's download list may be widened to every file afterwards, for the
+/// The files of an update `plan` that will likely be downloaded, for the download size status
+/// and update show and the disk-space check; the plan's download list may be widened to every file afterwards, for the
 /// skip rule to hash. Without an old file list, every file is planned, but those already the
 /// right size are likely kept by the skip rule, so they don't count. With one, every planned
 /// file counts: a changed file can keep its size.
@@ -373,10 +373,11 @@ fn status(
     let files = game_files(&release.manifest.file)?;
     let old = old_list(client, server, &game, &files, dir, report)?;
     let plan = plan(&files, &old, dir);
+    let likely = likely_downloads(&plan, &old, dir);
     report.info(&format!(
         "Download:  {} ({} files)",
-        bytes(download_size(dir, &plan.download)),
-        plan.download.len()
+        bytes(download_size(dir, &likely)),
+        likely.len()
     ));
     Ok(())
 }
