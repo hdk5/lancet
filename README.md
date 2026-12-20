@@ -120,6 +120,8 @@ We recommend [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher
 ./lancet --commandline "env WINEPREFIX=$HOME/.arknights GAMEID=0 PROTONPATH=GE-Proton umu-run %command%"
 ```
 
+The first time, run it from a terminal, as above. Before the game starts, umu downloads GE-Proton and the Steam Runtime, which takes a few minutes, and in a terminal you see the downloads and Wine's output. Started from a [launcher](#launchers), lancet's window closes a few seconds after umu starts, and nothing shows until the game appears.
+
 Any other way works too:
 
 ```sh
@@ -163,7 +165,7 @@ Terminal=true
 Categories=Game;
 ```
 
-`Path` is the folder lancet runs in, and `Terminal=true` opens a terminal window for lancet's progress that closes when the game starts. There's no shell, so paths must be absolute (`~` and `$HOME` don't work), and a `%` is written `%%`. With the command from [Linux](#linux):
+`Path` is the folder lancet runs in, and `Terminal=true` opens a terminal window for lancet's progress that closes when the game starts. There's no shell, so paths must be absolute (`~` and `$HOME` don't work), and a `%` is written `%%`. With the command from [Linux](#linux), best used once from a terminal first:
 
 ```ini
 Exec=/home/you/Games/lancet --server jp --commandline "env WINEPREFIX=/home/you/.arknights GAMEID=0 PROTONPATH=GE-Proton umu-run %%command%%"
