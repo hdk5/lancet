@@ -99,7 +99,18 @@ fn to_command(command: Option<Command>) -> commands::Command {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        // Wrong options: clap's message and its exit code (2), but in a window of lancet's own,
+        // as from a shortcut, the pause first. --help and --version also land here, and exit.
+        Err(e) => {
+            let _ = e.print();
+            if e.use_stderr() {
+                pause_if_own_console();
+            }
+            return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(2));
+        }
+    };
     let console = Console::new(args.verbose);
     let options = Options {
         server: args.server,
@@ -115,12 +126,17 @@ fn main() -> ExitCode {
         true => ExitCode::from(2),
         false => ExitCode::FAILURE,
     };
-    // Started by double-clicking: keep the window open long enough to read the error.
+    pause_if_own_console();
+    code
+}
+
+/// After an error, when lancet's window closes as it exits (started by double-clicking it or
+/// from a shortcut): keeps it open long enough to read the error.
+fn pause_if_own_console() {
     if platform::console_is_own() {
         eprint!("Press Enter to exit");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
-    code
 }
 
 #[cfg(test)]
