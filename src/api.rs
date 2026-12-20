@@ -76,6 +76,8 @@ pub struct FileEntry {
 /// The CDN hosts and the file list of the version in `game`.
 pub fn fetch_manifest(client: &ureq::Agent, server: Server, game: &GameConfig) -> Result<Release> {
     let cdn: Cdn = api_get(client, server, "/api/launcher/advanced/game/download/cdn")?;
+    require_https("the CDN", &cdn.primary_cdn)?;
+    require_https("the backup CDN", &cdn.back_up_cdn)?;
     let manifest = fetch_file_list(
         client,
         server,
@@ -97,6 +99,7 @@ pub fn fetch_file_list(
         server,
         &format!("/api/launcher/game/config/json?version={version}&file_path={basis}"),
     )?;
+    require_https("the file list", &manifest_url.url)?;
     Ok(client
         .get(&manifest_url.url)
         .call()?
@@ -104,13 +107,39 @@ pub fn fetch_file_list(
         .read_json()?)
 }
 
-/// The HTTP client for the API and the CDNs: no limit on a whole request,
+/// Stops unless `url`, an address the API gave for `what`, is HTTPS. Files are checked only
+/// with CRC-64, which can be forged on purpose, so they're only as safe as the connection.
+fn require_https(what: &str, url: &str) -> Result<()> {
+    if !url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        bail!(
+            "the server gave {what} as {url}, which isn't HTTPS; lancet only downloads over HTTPS"
+        );
+    }
+    Ok(())
+}
+
+/// The HTTP client for the API and the CDNs: HTTPS only, redirects included, since files are
+/// only checked with CRC-64 (see [`require_https`]). No limit on a whole request,
 /// since large files take minutes, but 15 seconds to connect, and an attempt fails when no
 /// data arrives for 30 seconds. TLS is rustls everywhere; the system checks certificates (the
 /// certificate store on Windows, the CA certificates on Linux), so trusted proxies keep working.
 /// Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
 pub fn client() -> ureq::Agent {
+    agent(true)
+}
+
+/// [`client`], but also for the plain-HTTP servers tests run on this computer.
+#[cfg(test)]
+pub fn test_client() -> ureq::Agent {
+    agent(false)
+}
+
+fn agent(https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .https_only(https_only)
         .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(30)))
@@ -208,6 +237,19 @@ fn auth_header(tag: &str, version: &str, time: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_only() {
+        require_https("the CDN", "https://cdn.example").unwrap();
+        require_https("the CDN", "HTTPS://cdn.example/x").unwrap();
+        for bad in ["http://cdn.example", "cdn.example", "", "ftp://cdn.example"] {
+            let err = require_https("the CDN", bad).unwrap_err().to_string();
+            assert!(err.contains("isn't HTTPS"), "{err}");
+        }
+        // The client itself refuses plain HTTP, redirects included, before connecting.
+        let err = client().get("http://127.0.0.1:1/").call().unwrap_err();
+        assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err}");
+    }
 
     #[test]
     fn auth_header_matches_reference() {

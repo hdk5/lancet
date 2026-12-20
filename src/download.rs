@@ -434,7 +434,7 @@ mod tests {
         };
         fs::write(dir.join("x.dll"), b"abc").unwrap();
         fs::write(dir.join("x.dll.tmp"), b"a").unwrap();
-        let client = crate::api::client();
+        let client = crate::api::test_client();
         let report = Recorder::default();
         let go = AtomicBool::new(false);
         download(&client, &nowhere, "/s", &file, &dir, &go, &report).unwrap();
@@ -492,7 +492,7 @@ mod tests {
     /// One download attempt, with progress recorded and ignored.
     fn fetch(url: &str, target: &Path, file: &GameFile) -> Result<()> {
         let go = AtomicBool::new(false);
-        let client = crate::api::client();
+        let client = crate::api::test_client();
         download_once(&client, url, target, file, &go, &Recorder::default())
     }
 
@@ -629,7 +629,7 @@ mod tests {
         let all: Vec<&GameFile> = files.iter().collect();
         let started = std::time::Instant::now();
         let err = download_all(
-            &crate::api::client(),
+            &crate::api::test_client(),
             &nowhere,
             "/s",
             &all,
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn downloads_many_files_in_parallel() {
-        let client = crate::api::client();
+        let client = crate::api::test_client();
         let dir = test_target("parallel").parent().unwrap().to_path_buf();
         let host = serve_names();
         let cdn = Cdn {
@@ -686,7 +686,7 @@ mod tests {
         if std::env::var_os("LANCET_LIVE_TESTS").is_none() {
             return;
         }
-        let client = crate::api::client();
+        let client = crate::api::test_client();
         for server in Server::ALL {
             let game: GameConfig = api_get(&client, server, "/api/launcher/game/config").unwrap();
             let release = fetch_manifest(&client, server, &game).unwrap();

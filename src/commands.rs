@@ -487,7 +487,7 @@ mod tests {
         let plan = plan(&files, &old, &dir);
         assert_eq!(plan.download.len(), 2);
 
-        let client = crate::api::client();
+        let client = crate::api::test_client();
         let downloaded = apply(
             &client,
             Server::EN,
@@ -573,7 +573,7 @@ mod tests {
         };
         let files = game_files(&release.manifest.file).unwrap();
         let plan = plan(&files, &[], &dir);
-        let client = crate::api::client();
+        let client = crate::api::test_client();
         let game = test_game();
         apply(
             &client,
