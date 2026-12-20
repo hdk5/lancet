@@ -79,7 +79,7 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
-    /// Check every file's checksum and re-download damaged ones
+    /// Check every file's checksum and re-download damaged ones, updating an outdated install
     Verify,
     /// Show the server, folder, and installed and latest versions
     Status,

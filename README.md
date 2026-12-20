@@ -74,7 +74,7 @@ Don't run lancet and the official launcher on the same folder at the same time.
 | `lancet update` | Update if needed, without starting the game |
 | `lancet launch` | Update if needed, then start the game; never installs |
 | `lancet launch --offline` | Start the game without going online: only checks that every file has the right size |
-| `lancet verify` | Check every file's checksum and download damaged ones again |
+| `lancet verify` | Check every file's checksum and download damaged ones again. An outdated install is updated on the way |
 | `lancet status` | Show the server, folder, installed and latest version |
 
 Options for every command:

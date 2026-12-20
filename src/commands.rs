@@ -184,39 +184,23 @@ fn update(
     let files = game_files(&release.manifest.file)?;
     let old = old_list(client, server, game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
+    let likely = likely_downloads(&plan, &old, dir);
     if full {
         plan.download = files.iter().collect();
     }
-    let size = download_size(dir, &likely_downloads(&plan, &old, full, dir));
-    let free = free_space(dir);
-    let free_text = free.map_or(String::new(), |n| format!(", free space: {}", bytes(n)));
-    report.info(&format!(
-        "Download: {} ({} of {} files){free_text}",
-        bytes(size),
-        plan.download.len(),
-        files.len()
-    ));
-    if !plan.delete.is_empty() {
-        report.info(&format!("Delete:   {} files", plan.delete.len()));
-    }
-    check_space(size, free)?;
+    check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
     apply(client, server, game, &release, &plan, dir, report)?;
     report.info("Done");
     Ok(())
 }
 
-/// The files of `plan` that will likely be downloaded, for the download size and the disk-space
-/// check. When nothing tells which files changed (a `full` plan, or no old file list, which
-/// plans every file), files already the right size are likely kept by the skip rule after
-/// hashing, so they don't count. Otherwise every planned file counts: a changed file can keep
-/// its size.
-fn likely_downloads<'a>(
-    plan: &Plan<'a>,
-    old: &[GameFile],
-    full: bool,
-    dir: &Path,
-) -> Vec<&'a GameFile> {
-    match full || old.is_empty() {
+/// The files of an update `plan` that will likely be downloaded, for the download size and the
+/// disk-space check; the plan's download list may be widened to every file afterwards, for the
+/// skip rule to hash. Without an old file list, every file is planned, but those already the
+/// right size are likely kept by the skip rule, so they don't count. With one, every planned
+/// file counts: a changed file can keep its size.
+fn likely_downloads<'a>(plan: &Plan<'a>, old: &[GameFile], dir: &Path) -> Vec<&'a GameFile> {
+    match old.is_empty() {
         true => plan
             .download
             .iter()
@@ -225,6 +209,31 @@ fn likely_downloads<'a>(
             .collect(),
         false => plan.download.clone(),
     }
+}
+
+/// Shows what will likely be downloaded and deleted, of `total` files, and stops if it doesn't
+/// fit on the drive. Nothing to download or delete shows nothing.
+fn check_download(
+    likely: &[&GameFile],
+    total: usize,
+    delete: usize,
+    dir: &Path,
+    report: &dyn Report,
+) -> Result<()> {
+    let size = download_size(dir, likely);
+    let free = free_space(dir);
+    if !likely.is_empty() {
+        let free_text = free.map_or(String::new(), |n| format!(", free space: {}", bytes(n)));
+        report.info(&format!(
+            "Download: {} ({} of {total} files){free_text}",
+            bytes(size),
+            likely.len()
+        ));
+    }
+    if delete > 0 {
+        report.info(&format!("Delete:   {delete} files"));
+    }
+    check_space(size, free)
 }
 
 /// The old file list, chosen as the official launcher does: if the local
@@ -287,25 +296,36 @@ fn check_space(size: u64, free: Option<u64>) -> Result<()> {
 }
 
 /// `lancet verify`: plans every file of the latest version for download. The skip
-/// rule hashes each one and only downloads those that are missing or damaged.
+/// rule hashes each one and only downloads those that are missing or damaged. An outdated
+/// install is updated on the way, as `update` would, and says so.
 fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report) -> Result<()> {
+    let tag = server.tag();
     let game: GameConfig = api_get(client, server, "/api/launcher/game/config")?;
+    let latest = &game.game_latest_version;
+    let outdated = metadata::installed(dir, tag)
+        .map(|i| i.version)
+        .filter(|v| version_cmp(v, latest) == CmpOrdering::Less);
     let release = fetch_manifest(client, server, &game)?;
     let files = game_files(&release.manifest.file)?;
+    match &outdated {
+        Some(v) => report.info(&format!(
+            "Updating {tag} {v} to {latest}, checking all {} files",
+            files.len()
+        )),
+        None => report.info(&format!("Checking {} files of {tag} {latest}", files.len())),
+    }
     let old = old_list(client, server, &game, &files, dir, report)?;
-    let plan = Plan {
-        download: files.iter().collect(),
-        ..plan(&files, &old, dir)
+    let mut plan = plan(&files, &old, dir);
+    let likely = likely_downloads(&plan, &old, dir);
+    plan.download = files.iter().collect();
+    check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
+    let downloaded = apply(client, server, &game, &release, &plan, dir, report)?;
+    let done = match outdated {
+        Some(_) => "downloaded",
+        None => "repaired",
     };
     report.info(&format!(
-        "Checking {} files of {} {}",
-        files.len(),
-        server.tag(),
-        game.game_latest_version
-    ));
-    let repaired = apply(client, server, &game, &release, &plan, dir, report)?;
-    report.info(&format!(
-        "Checked {} files, repaired {repaired}",
+        "Checked {} files, {done} {downloaded}",
         files.len()
     ));
     Ok(())
@@ -576,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn likely_downloads_without_an_old_list() {
+    fn download_estimate() {
         let dir = test_target("likely").parent().unwrap().to_path_buf();
         let entry = |path: &str, hash: u64| FileEntry {
             path: path.into(),
@@ -586,23 +606,20 @@ mod tests {
         let files = game_files(&[entry("/a.bin", 1), entry("/b.bin", 2)]).unwrap();
         // a.bin is there with the right size, b.bin is missing.
         fs::write(dir.join("a.bin"), "12345").unwrap();
-        let likely = |old: &[GameFile], full| {
-            let mut plan = plan(&files, old, &dir);
-            if full {
-                plan.download = files.iter().collect();
-            }
-            let likely = likely_downloads(&plan, old, full, &dir);
+        let likely = |old: &[GameFile]| {
+            let plan = plan(&files, old, &dir);
+            let likely = likely_downloads(&plan, old, &dir);
             likely.iter().map(|f| f.path.clone()).collect::<Vec<_>>()
         };
 
         // No old list: every file is planned, but a.bin likely stays.
-        assert_eq!(likely(&[], false), ["b.bin"]);
-        // A full plan: the same.
+        assert_eq!(likely(&[]), ["b.bin"]);
+        // An old list without changes: only the missing file.
         let unchanged = game_files(&[entry("/a.bin", 1), entry("/b.bin", 2)]).unwrap();
-        assert_eq!(likely(&unchanged, true), ["b.bin"]);
+        assert_eq!(likely(&unchanged), ["b.bin"]);
         // With an old list, a changed file counts even with the same size.
         let changed = game_files(&[entry("/a.bin", 9), entry("/b.bin", 2)]).unwrap();
-        assert_eq!(likely(&changed, false), ["a.bin", "b.bin"]);
+        assert_eq!(likely(&changed), ["a.bin", "b.bin"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
