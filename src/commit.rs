@@ -124,16 +124,17 @@ fn with_retries<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-/// Whether `e` means another program holds the file: access denied, or on Windows a sharing or
-/// lock violation.
+/// Whether `e` means another program holds the file: on Windows, access denied, busy, or a
+/// sharing or lock violation. Elsewhere an open file doesn't stop a rename or delete, and these
+/// errors don't go away by waiting, so nothing counts.
 fn blocked(e: &io::Error) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
-    matches!(
-        e.kind(),
-        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
-    ) || (cfg!(windows)
-        && matches!(
+    cfg!(windows)
+        && (matches!(
+            e.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
+        ) || matches!(
             e.raw_os_error(),
             Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
         ))
@@ -218,16 +219,22 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(calls, 1);
 
+        // Access denied means a file held open only on Windows; elsewhere it's final.
         let mut calls = 0;
-        with_retries(|| {
+        let result = with_retries(|| {
             calls += 1;
             match calls {
                 1 | 2 => Err(io::Error::from(ErrorKind::PermissionDenied)),
                 _ => Ok(()),
             }
-        })
-        .unwrap();
-        assert_eq!(calls, 3);
+        });
+        if cfg!(windows) {
+            result.unwrap();
+            assert_eq!(calls, 3);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]
