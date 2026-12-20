@@ -97,11 +97,11 @@ pub fn fetch_file_list(
     version: &str,
     basis: &str,
 ) -> Result<Manifest> {
-    let manifest_url: ManifestUrl = api_get(
-        client,
-        server,
-        &format!("/api/launcher/game/config/json?version={version}&file_path={basis}"),
-    )?;
+    // Both may come from the local manifest.json, so ureq encodes them: a `&`, `#` or space must
+    // stay part of the value.
+    let query = [("version", version), ("file_path", basis)];
+    let manifest_url: ManifestUrl =
+        api_get_query(client, server, "/api/launcher/game/config/json", &query)?;
     // A version the server doesn't know gets a reply without a URL, not an error.
     if manifest_url.url.is_empty() {
         bail!("the server has no file list for {version}");
@@ -162,10 +162,21 @@ fn agent(https_only: bool) -> ureq::Agent {
 
 /// GET an API endpoint and unwrap its `{code, msg, data}` envelope.
 pub fn api_get<T: DeserializeOwned>(client: &ureq::Agent, server: Server, path: &str) -> Result<T> {
+    api_get_query(client, server, path, &[])
+}
+
+/// [`api_get`] with query parameters, which ureq encodes.
+fn api_get_query<T: DeserializeOwned>(
+    client: &ureq::Agent,
+    server: Server,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<T> {
     let url = format!("{}{path}", server.api());
     // An HTTP error status may still carry the envelope, with the server's message.
     let mut response = client
         .get(&url)
+        .query_pairs(query.iter().copied())
         .config()
         .http_status_as_error(false)
         .build()
