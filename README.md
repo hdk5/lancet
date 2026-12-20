@@ -205,7 +205,7 @@ Network errors are retried. If one still fails, run lancet again: finished files
 
 ## Building
 
-With a recent stable Rust:
+With Rust 1.100 or later:
 
 ```
 cargo build --release
