@@ -51,7 +51,8 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  # The executable is static (musl), so it runs on any x86-64 distribution.
+  # The executable is static (musl), so it runs on any x86-64 distribution. Clippy and the tests
+  # use that same target, so the build that ships is the one tested.
   linux:
     name: Linux
     runs-on: ubuntu-latest
@@ -69,9 +70,9 @@ jobs:
           shared-key: linux
           save-if: ${{ github.ref_name == github.event.repository.default_branch }}
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --target x86_64-unknown-linux-musl --all-targets -- -D warnings
       - name: Test
-        run: cargo test
+        run: cargo test --target x86_64-unknown-linux-musl
       - name: Build
         run: cargo build --release --target x86_64-unknown-linux-musl
       - name: Check that it's static

@@ -72,7 +72,7 @@ jobs:
           shared-key: linux
           save-if: false
       - name: Test
-        run: cargo test
+        run: cargo test --target x86_64-unknown-linux-musl
       - name: Build
         run: cargo build --release --target x86_64-unknown-linux-musl
       - name: Check that it's static
