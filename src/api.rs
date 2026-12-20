@@ -24,12 +24,15 @@ static LAUNCHER_VERSION: OnceLock<String> = OnceLock::new();
 /// What the official launcher sends: its requests go through axios 1.5.0 in Node.
 const USER_AGENT: &str = "axios/1.5.0";
 
+/// The API's `{code, msg, data}` envelope. `data` is read as plain JSON first: an error reply's
+/// `data` (often `{}`) doesn't fit what a success carries, and its `msg` must not get lost.
 #[derive(Deserialize)]
-struct ApiResponse<T> {
+struct ApiResponse {
     code: i64,
     #[serde(default)]
     msg: String,
-    data: Option<T>,
+    #[serde(default)]
+    data: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +102,10 @@ pub fn fetch_file_list(
         server,
         &format!("/api/launcher/game/config/json?version={version}&file_path={basis}"),
     )?;
+    // A version the server doesn't know gets a reply without a URL, not an error.
+    if manifest_url.url.is_empty() {
+        bail!("the server has no file list for {version}");
+    }
     require_https("the file list", &manifest_url.url)?;
     Ok(client
         .get(&manifest_url.url)
@@ -156,22 +163,36 @@ fn agent(https_only: bool) -> ureq::Agent {
 /// GET an API endpoint and unwrap its `{code, msg, data}` envelope.
 pub fn api_get<T: DeserializeOwned>(client: &ureq::Agent, server: Server, path: &str) -> Result<T> {
     let url = format!("{}{path}", server.api());
-    let response: ApiResponse<T> = client
+    // An HTTP error status may still carry the envelope, with the server's message.
+    let mut response = client
         .get(&url)
+        .config()
+        .http_status_as_error(false)
+        .build()
         .header(
             "Authorization",
             auth_header(server.tag(), launcher_version(), unix_time()),
         )
-        .call()?
-        .body_mut()
-        .read_json()
-        .with_context(|| format!("unexpected response from {url}"))?;
-    if response.code != 200 {
-        bail!("{url}: server error {}: {}", response.code, response.msg);
+        .call()?;
+    let status = response.status();
+    let reply = match response.body_mut().read_json::<ApiResponse>() {
+        Ok(reply) => reply,
+        Err(_) if !status.is_success() => bail!("{url}: HTTP {status}"),
+        Err(e) => return Err(e).with_context(|| format!("unexpected response from {url}")),
+    };
+    unwrap_reply(&url, reply)
+}
+
+/// The `data` of a reply from `url`, or the server's error: `code` is checked before `data` is
+/// read as `T`.
+fn unwrap_reply<T: DeserializeOwned>(url: &str, reply: ApiResponse) -> Result<T> {
+    if reply.code != 200 {
+        bail!("{url}: server error {}: {}", reply.code, reply.msg);
     }
-    response
-        .data
-        .with_context(|| format!("{url}: response has no data"))
+    if reply.data.is_null() {
+        bail!("{url}: response has no data");
+    }
+    serde_json::from_value(reply.data).with_context(|| format!("unexpected response from {url}"))
 }
 
 fn unix_time() -> u64 {
@@ -237,6 +258,36 @@ fn auth_header(tag: &str, version: &str, time: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_replies() {
+        let url = "https://api.example/x";
+        let reply = |json: &str| serde_json::from_str::<ApiResponse>(json).unwrap();
+        let unwrap = |json: &str| unwrap_reply::<Cdn>(url, reply(json));
+
+        let ok = unwrap(r#"{"code":200,"msg":"","data":{"primary_cdn":"a","back_up_cdn":"b"}}"#);
+        assert_eq!(ok.unwrap().back_up_cdn, "b");
+        // An error's data doesn't fit, but its message still comes through.
+        let err = unwrap(r#"{"code":500,"msg":"try again later","data":{}}"#)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "https://api.example/x: server error 500: try again later"
+        );
+        let err = unwrap(r#"{"code":401}"#).err().unwrap();
+        assert_eq!(err.to_string(), "https://api.example/x: server error 401: ");
+        // Success without data, or with data of the wrong shape.
+        let err = unwrap(r#"{"code":200,"msg":"ok"}"#).err().unwrap();
+        assert!(err.to_string().ends_with("response has no data"), "{err:#}");
+        let err = unwrap(r#"{"code":200,"data":{"primary_cdn":1}}"#)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().starts_with("unexpected response"),
+            "{err:#}"
+        );
+    }
 
     #[test]
     fn https_only() {
