@@ -1,7 +1,12 @@
-# Proposes updates to the actions the workflows use, including the ones pinned to a commit.
+# Proposes updates to the actions the workflows use, including the ones pinned to a commit, and
+# to the Rust crates.
 version: 2
 updates:
   - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: monthly
