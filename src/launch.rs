@@ -137,30 +137,43 @@ impl Started {
     }
 }
 
+/// What `--commandline` replaces with the game's command.
+const COMMAND: &str = "%command%";
+
 /// The program to start and its arguments: the game's executable and params,
-/// put into the command line like Steam's launch options. `%command%` there stands for them;
-/// without it, the command line's words are added after them.
+/// put into the command line like Steam's launch options. As Steam does, `%command%` is
+/// replaced as text, wherever it appears, with the game's command, each word in double quotes;
+/// only then is the line split into words. So `sh -c 'gamemoderun %command%'` gives `sh` the
+/// game's quoted command inside its one argument. Without `%command%`, the command line's words
+/// are added after the game's.
 fn launch_argv(exe: &Path, params: &[String], commandline: &str) -> Result<Vec<OsString>> {
-    let game: Vec<OsString> = std::iter::once(exe.as_os_str().to_owned())
-        .chain(params.iter().map(OsString::from))
-        .collect();
-    let words = split_words(commandline)?;
-    if !words.iter().any(|w| w == "%command%") {
-        return Ok(game
-            .into_iter()
-            .chain(words.into_iter().map(OsString::from))
+    if !commandline.contains(COMMAND) {
+        return Ok(std::iter::once(exe.as_os_str().to_owned())
+            .chain(params.iter().map(OsString::from))
+            .chain(split_words(commandline)?.into_iter().map(OsString::from))
             .collect());
     }
-    Ok(words
+    let exe = exe.to_str().with_context(|| {
+        format!(
+            "the game's path, {}, isn't valid Unicode, so it can't go into --commandline",
+            exe.display()
+        )
+    })?;
+    let game: Vec<String> = std::iter::once(exe)
+        .chain(params.iter().map(String::as_str))
+        .map(quote_word)
+        .collect();
+    let line = commandline.replace(COMMAND, &game.join(" "));
+    Ok(split_words(&line)?
         .into_iter()
-        .flat_map(|w| {
-            if w == "%command%" {
-                game.clone()
-            } else {
-                vec![w.into()]
-            }
-        })
+        .map(OsString::from)
         .collect())
+}
+
+/// `word` in double quotes, so [`split_words`] gives it back whole. A double quote in it is
+/// written as `'"'`, since quoted parts of one word join up.
+fn quote_word(word: &str) -> String {
+    format!("\"{}\"", word.replace('"', "\"'\"'\""))
 }
 
 /// Splits a command line into words at spaces. Double or single quotes keep spaces in a word
@@ -199,10 +212,11 @@ fn split_words(s: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
-/// A word as it could be typed back into a command line.
+/// A word as it could be typed back into a command line: quoted only when it needs to be.
 fn show_word(word: &str) -> String {
-    if word.is_empty() || word.contains(char::is_whitespace) {
-        format!("\"{word}\"")
+    let special = |c: char| c.is_whitespace() || c == '"' || c == '\'';
+    if word.is_empty() || word.contains(special) {
+        quote_word(word)
     } else {
         word.to_string()
     }
@@ -466,5 +480,28 @@ mod tests {
                 "-x"
             ]
         );
+        // Replaced as text, also inside a word, before splitting: a wrapper that takes a whole
+        // command as one argument gets the game's quoted command in it.
+        assert_eq!(
+            argv("sh -c 'gamemoderun %command%'"),
+            ["sh", "-c", r#"gamemoderun "/games/Arknights.exe" "-p""#]
+        );
+        assert_eq!(argv("x%command%y"), ["x/games/Arknights.exe", "-py"]);
+        assert_eq!(
+            argv("%command% %command%"),
+            ["/games/Arknights.exe", "-p", "/games/Arknights.exe", "-p"]
+        );
+        // Spaces and both kinds of quotes in the path and params come through whole.
+        let odd = Path::new(r#"/my games/it's "x".exe"#);
+        let params = [String::new(), "a 'b' \"c\"".to_string()];
+        let argv = launch_argv(odd, &params, "run %command%").unwrap();
+        let odd = odd.as_os_str().to_owned();
+        assert_eq!(argv, ["run".into(), odd, "".into(), "a 'b' \"c\"".into()]);
+
+        // The line lancet shows splits back into the same words.
+        let words = ["sh", "-c", r#"printf "%s" "/a b/x.exe""#, "", "it's"];
+        let shown: Vec<String> = words.iter().map(|w| show_word(w)).collect();
+        assert_eq!(shown[0], "sh");
+        assert_eq!(split_words(&shown.join(" ")).unwrap(), words);
     }
 }

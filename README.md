@@ -88,7 +88,7 @@ Options for every command:
 
 ### `--commandline`
 
-`%command%` stands for the game and its arguments, so a wrapper goes before it:
+It works like Steam's launch options. `%command%` stands for the game and its arguments, so a wrapper goes before it:
 
 ```
 lancet --commandline "umu-run %command%"
@@ -100,7 +100,15 @@ Without `%command%`, the words go after the game's own arguments:
 lancet --commandline "-popupwindow"
 ```
 
-Words are split at spaces, and quotes keep spaces inside one. There's no shell: `$VAR` isn't expanded and `VAR=value` doesn't set anything, so use `env` to set variables. Backslashes are plain characters, so Windows paths need no escaping.
+As in Steam, `%command%` is replaced as text, wherever it is, with the game's path and arguments, each in double quotes. So it also works inside a word or a quoted argument, for wrappers that take a whole command as one argument:
+
+```
+lancet --commandline "sh -c 'gamemoderun %command%'"
+```
+
+Because the quotes are added for you, don't put `%command%` in double quotes yourself: as in Steam, the quotes would double up and a path with spaces would split.
+
+Then the line is split into words at spaces, and quotes keep spaces inside one. There's no shell: `$VAR` isn't expanded and `VAR=value` doesn't set anything, so use `env` to set variables. Backslashes are plain characters, so Windows paths need no escaping.
 
 ## Linux
 
