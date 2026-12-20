@@ -1,12 +1,12 @@
 //! Starting the game.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::metadata;
 use crate::platform;
@@ -23,18 +23,39 @@ pub fn launch_installed(
 ) -> Result<()> {
     let installed = metadata::installed(dir, tag)
         .with_context(|| format!("{} has no complete {tag} install", dir.display()))?;
-    launch(dir, &installed.exe, &installed.params, commandline, report)
+    // Run from a shell, whose terminal stays open: like any program started there, the game
+    // shares it. Otherwise lancet's window closes when it exits, as after a double-click.
+    let foreground = io::stdin().is_terminal() && !platform::console_is_own();
+    let how = Launch {
+        commandline,
+        foreground,
+    };
+    launch(dir, &installed.exe, &installed.params, how, report)
 }
 
-/// Starts the game: `<dir>\<exe>.exe` with `params`, in `dir`, detached from
-/// the console. Waits a few seconds to report a game that exits with an error right away.
+/// How to start the game.
+#[derive(Clone, Copy)]
+struct Launch<'a> {
+    /// `--commandline`.
+    commandline: Option<&'a str>,
+    /// Share lancet's terminal and wait for the game to exit, instead of detaching it.
+    foreground: bool,
+}
+
+/// Starts the game: `<dir>\<exe>.exe` with `params`, in `dir`. In the foreground it shares
+/// lancet's terminal, and an exit with an error is reported whenever it comes. Otherwise it's
+/// detached from the console, and watched for a few seconds for an exit with an error.
 fn launch(
     dir: &Path,
     exe: &str,
     params: &[String],
-    commandline: Option<&str>,
+    how: Launch,
     report: &dyn Report,
 ) -> Result<()> {
+    let Launch {
+        commandline,
+        foreground,
+    } = how;
     let name = if exe.to_lowercase().ends_with(".exe") {
         exe.to_string()
     } else {
@@ -56,10 +77,11 @@ fn launch(
         };
         format!("can't start {}{hint}", program.to_string_lossy())
     };
-    let spawned = platform::detach(&mut std::process::Command::new(program))
-        .args(&argv[1..])
-        .current_dir(dir)
-        .spawn();
+    let mut command = std::process::Command::new(program);
+    if !foreground {
+        platform::detach(&mut command);
+    }
+    let spawned = command.args(&argv[1..]).current_dir(dir).spawn();
     let mut started = match spawned {
         Ok(child) => Started::Child(child),
         #[cfg(windows)]
@@ -70,6 +92,15 @@ fn launch(
         }
         Err(e) => return Err(e).with_context(cant_start),
     };
+    if foreground {
+        let exit = loop {
+            match started.exit()? {
+                Some(exit) => break exit,
+                None => thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        return exit.map_err(|status| anyhow!("{name} exited with {status}"));
+    }
     let since = Instant::now();
     while since.elapsed() < LAUNCH_WAIT {
         match started.exit()? {
@@ -81,7 +112,7 @@ fn launch(
     Ok(())
 }
 
-/// The started program, watched for an exit right away.
+/// The started program, watched for how it exits.
 enum Started {
     Child(std::process::Child),
     /// Started through the shell, for administrator rights.
@@ -213,9 +244,15 @@ mod tests {
     use std::fs;
     use std::process::{Child, Command, Stdio};
 
+    use crate::test_util::{Recorder, test_target};
+
     #[cfg(windows)]
-    use crate::test_util::Recorder;
-    use crate::test_util::test_target;
+    fn detached(commandline: Option<&str>) -> Launch<'_> {
+        Launch {
+            commandline,
+            foreground: false,
+        }
+    }
 
     #[test]
     #[cfg(windows)]
@@ -231,7 +268,7 @@ mod tests {
             &dir,
             "Game",
             &args(&["/c", "echo ok>started.txt"]),
-            None,
+            detached(None),
             &Recorder::default(),
         )
         .unwrap();
@@ -244,7 +281,7 @@ mod tests {
             &dir,
             "Game.exe",
             &args(&["/c", "exit 0"]),
-            None,
+            detached(None),
             &Recorder::default(),
         )
         .unwrap();
@@ -253,19 +290,19 @@ mod tests {
             &dir,
             "Game",
             &args(&["/c", "exit 3"]),
-            None,
+            detached(None),
             &Recorder::default(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("exit code: 3"), "{err:#}");
-        assert!(launch(&dir, "Missing", &[], None, &Recorder::default()).is_err());
+        assert!(launch(&dir, "Missing", &[], detached(None), &Recorder::default()).is_err());
 
         // Through a command line: words after the params, or around %command%.
         launch(
             &dir,
             "Game",
             &args(&["/c", "echo"]),
-            Some("one>out1.txt"),
+            detached(Some("one>out1.txt")),
             &Recorder::default(),
         )
         .unwrap();
@@ -277,7 +314,7 @@ mod tests {
             &dir,
             "Missing",
             &args(&["x"]),
-            Some(&wrapped),
+            detached(Some(&wrapped)),
             &Recorder::default(),
         )
         .unwrap();
@@ -291,6 +328,49 @@ mod tests {
             out2.trim(),
             format!("{} x", dir.join("Missing.exe").display())
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn launching_in_the_foreground() {
+        let dir = test_target("foreground").parent().unwrap().to_path_buf();
+        // A stand-in for the game: a copy of cmd.exe on Windows, of sh elsewhere.
+        let (shell, name, flag) = if cfg!(windows) {
+            let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
+            (system.join("System32").join("cmd.exe"), "Game.exe", "/c")
+        } else {
+            (PathBuf::from("/bin/sh"), "Game.exe", "-c")
+        };
+        fs::copy(shell, dir.join(name)).unwrap();
+        let foreground = Launch {
+            commandline: None,
+            foreground: true,
+        };
+        let run = |script: &str| {
+            let params = [flag.to_string(), script.to_string()];
+            launch(&dir, "Game", &params, foreground, &Recorder::default())
+        };
+
+        // lancet waits for it: what it did is done when launch returns.
+        run("echo ok>started.txt").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("started.txt")).unwrap().trim(),
+            "ok"
+        );
+        // An exit with an error is reported even after the few seconds a detached start waits.
+        let late = match cfg!(windows) {
+            true => "ping -n 5 127.0.0.1 >nul & exit 4",
+            false => "sleep 4; exit 4",
+        };
+        let since = Instant::now();
+        let err = run(late).unwrap_err();
+        assert!(since.elapsed() > LAUNCH_WAIT);
+        assert!(
+            err.to_string().starts_with("Game.exe exited with"),
+            "{err:#}"
+        );
+        assert!(err.to_string().ends_with('4'), "{err:#}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

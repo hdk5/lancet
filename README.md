@@ -29,6 +29,8 @@ Put `lancet.exe` in the folder where you want the game, for example `D:\Games`, 
 
 The console window closes when the game starts. If something goes wrong, it stays open to show the error.
 
+Run from a terminal instead, lancet stays until the game exits, like any program started there: the game's output (or Wine's) shows in the terminal, and if the game exits with an error, lancet says so.
+
 Stopped halfway, by closing the window, pressing Ctrl+C or losing the connection? Run it again: it picks up where it left off.
 
 lancet downloads the game client itself, about 3.6 GB for EN. On first start the game downloads most of its data on its own, about 22 GB for EN, as it does with the official launcher.
@@ -51,23 +53,7 @@ lancet --path "D:\Games\Arknights KR"
 
 ### Several servers
 
-Keep one launcher file per server next to `lancet.exe`, and double-click the one you want. On Windows, a `.bat` file such as `Arknights JP.bat`:
-
-```bat
-@cd /d "%~dp0"
-@lancet.exe --server jp || pause
-```
-
-The `|| pause` keeps the window open after an error: run from a `.bat`, lancet can't tell that the window will close.
-
-On Linux, a shell script:
-
-```sh
-#!/bin/sh
-cd "$(dirname "$0")" && exec ./lancet --server jp "$@"
-```
-
-A shortcut works too: add `--server jp` to its target, and set "Start in" to the folder with the games.
+Keep the installs side by side, with one `lancet.exe` next to them, and make a [launcher](#launchers) for each server that passes its `--server`.
 
 ### Using an official launcher's install
 
@@ -133,9 +119,56 @@ Any other way works too:
 ./lancet --commandline "env WINEPREFIX=$HOME/.arknights wine %command%"
 ```
 
-lancet doesn't remember the command, so put it in a script like the one in [Several servers](#several-servers).
+lancet doesn't remember the command, so put it in a [launcher](#launchers).
 
 lancet won't update while the game is running, and it can see the game running under Wine or Proton too.
+
+## Launchers
+
+lancet keeps no settings, so options you always use, such as `--server jp` or the `--commandline` Linux needs, go into a launcher you double-click instead of lancet itself.
+
+A launcher should give lancet a window of its own, as double-clicking it does: the window then closes when the game starts and stays open after an error. If it shares a window with something else, such as a shell or a `.bat` file, lancet can't tell it from a terminal and keeps it open until the game exits.
+
+### Windows
+
+**A shortcut:** right-click `lancet.exe`, choose "Create shortcut" (under "Show more options" on Windows 11), and name it, for example, `Arknights JP`. In its Properties, add ` --server jp` to the end of "Target". Leave "Start in" as it is: the folder with `lancet.exe`.
+
+**A `.bat` file** next to `lancet.exe`, such as `Arknights JP.bat`:
+
+```bat
+@start "" /d "%~dp0" "%~dp0lancet.exe" --server jp
+```
+
+`start` opens a new window for lancet and lets the `.bat` file's window close. Without it, lancet would share that window and keep it open until the game exits.
+
+### Linux
+
+**A desktop entry** puts it in the application menu of GNOME, KDE Plasma, Xfce, Cinnamon and other desktops. Save it as `~/.local/share/applications/arknights-jp.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Arknights JP
+Exec=/home/you/Games/lancet --server jp
+Path=/home/you/Games
+Terminal=true
+Categories=Game;
+```
+
+`Path` is the folder lancet runs in, and `Terminal=true` opens a terminal window for lancet's progress that closes when the game starts. There's no shell, so paths must be absolute (`~` and `$HOME` don't work), and a `%` is written `%%`. With the command from [Linux](#linux):
+
+```ini
+Exec=/home/you/Games/lancet --server jp --commandline "env WINEPREFIX=/home/you/.arknights GAMEID=0 PROTONPATH=GE-Proton umu-run %%command%%"
+```
+
+**A shell script** next to `lancet`, such as `arknights-jp.sh`, made executable with `chmod +x`:
+
+```sh
+#!/bin/sh
+cd "$(dirname "$0")" && exec ./lancet --server jp "$@"
+```
+
+`exec` makes lancet take the script's place, so in a terminal window opened just for the script, it closes that window when the game starts. Run from a shell you keep using, it stays until the game exits, as lancet itself does.
 
 ## When it stops with an error
 
