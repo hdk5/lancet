@@ -13,7 +13,7 @@ use windows_sys::Win32::Foundation::{
     SetHandleInformation, WAIT_OBJECT_0,
 };
 
-use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
@@ -34,15 +34,27 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-/// The user's locale name, such as `en-US` or `ja-JP`.
+/// The user's display language, such as `en-US` or `ja-JP`: the language of Windows' menus and
+/// messages, not the region format used for dates and numbers.
 pub fn user_locale() -> Option<String> {
-    // LOCALE_NAME_MAX_LENGTH
-    let mut buf = [0u16; 85];
-    // SAFETY: the buffer and its length match; the call writes at most that many characters.
-    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-    // The length includes the terminating null; 0 means failure.
-    let len = usize::try_from(len).ok().filter(|&n| n > 1)?;
-    Some(String::from_utf16_lossy(&buf[..len - 1]))
+    let (mut count, mut len) = (0u32, 0u32);
+    // SAFETY: a null buffer with a length of 0 asks only for the length needed.
+    let ok =
+        unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, null_mut(), &mut len) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: the buffer holds the `len` characters the first call asked for.
+    let ok = unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buf.as_mut_ptr(), &mut len)
+    };
+    if ok == 0 {
+        return None;
+    }
+    // Null-terminated names, the display language first, then its fallbacks.
+    let first = buf.split(|&c| c == 0).next()?;
+    (!first.is_empty()).then(|| String::from_utf16_lossy(first))
 }
 
 /// Bytes the current user may still write on the drive holding `dir`, an existing folder.
