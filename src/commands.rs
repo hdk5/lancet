@@ -187,12 +187,7 @@ fn update(
     if full {
         plan.download = files.iter().collect();
     }
-    // In a full plan, files already the right size are likely kept by the skip rule.
-    let likely: Vec<&GameFile> = match full {
-        true => files.iter().filter(|f| !size_ok(dir, f)).collect(),
-        false => plan.download.clone(),
-    };
-    let size = download_size(dir, &likely);
+    let size = download_size(dir, &likely_downloads(&plan, &old, full, dir));
     let free = free_space(dir);
     let free_text = free.map_or(String::new(), |n| format!(", free space: {}", bytes(n)));
     report.info(&format!(
@@ -208,6 +203,28 @@ fn update(
     apply(client, server, game, &release, &plan, dir, report)?;
     report.info("Done");
     Ok(())
+}
+
+/// The files of `plan` that will likely be downloaded, for the download size and the disk-space
+/// check. When nothing tells which files changed (a `full` plan, or no old file list, which
+/// plans every file), files already the right size are likely kept by the skip rule after
+/// hashing, so they don't count. Otherwise every planned file counts: a changed file can keep
+/// its size.
+fn likely_downloads<'a>(
+    plan: &Plan<'a>,
+    old: &[GameFile],
+    full: bool,
+    dir: &Path,
+) -> Vec<&'a GameFile> {
+    match full || old.is_empty() {
+        true => plan
+            .download
+            .iter()
+            .copied()
+            .filter(|f| !size_ok(dir, f))
+            .collect(),
+        false => plan.download.clone(),
+    }
 }
 
 /// The old file list, chosen as the official launcher does: if the local
@@ -555,6 +572,37 @@ mod tests {
         );
         assert_eq!(metadata::old_files(&dir).len(), 1);
         lock::release(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn likely_downloads_without_an_old_list() {
+        let dir = test_target("likely").parent().unwrap().to_path_buf();
+        let entry = |path: &str, hash: u64| FileEntry {
+            path: path.into(),
+            hash: hash.to_string(),
+            size: "5".into(),
+        };
+        let files = game_files(&[entry("/a.bin", 1), entry("/b.bin", 2)]).unwrap();
+        // a.bin is there with the right size, b.bin is missing.
+        fs::write(dir.join("a.bin"), "12345").unwrap();
+        let likely = |old: &[GameFile], full| {
+            let mut plan = plan(&files, old, &dir);
+            if full {
+                plan.download = files.iter().collect();
+            }
+            let likely = likely_downloads(&plan, old, full, &dir);
+            likely.iter().map(|f| f.path.clone()).collect::<Vec<_>>()
+        };
+
+        // No old list: every file is planned, but a.bin likely stays.
+        assert_eq!(likely(&[], false), ["b.bin"]);
+        // A full plan: the same.
+        let unchanged = game_files(&[entry("/a.bin", 1), entry("/b.bin", 2)]).unwrap();
+        assert_eq!(likely(&unchanged, true), ["b.bin"]);
+        // With an old list, a changed file counts even with the same size.
+        let changed = game_files(&[entry("/a.bin", 9), entry("/b.bin", 2)]).unwrap();
+        assert_eq!(likely(&changed, false), ["a.bin", "b.bin"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
