@@ -87,8 +87,16 @@ fn launch(
         #[cfg(windows)]
         Err(e) if platform::requires_elevation(&e) => {
             report.info("It needs administrator rights: Windows will ask for them.");
-            let process = platform::start_elevated(program, &argv[1..], dir);
-            Started::Elevated(process.with_context(cant_start)?)
+            match platform::start_elevated(program, &argv[1..], dir).with_context(cant_start)? {
+                Some(process) => Started::Elevated(process),
+                // Rare: started, but there's nothing to wait for or check its exit by.
+                None => {
+                    report.info(&format!(
+                        "Started {name}, but Windows gave no way to watch it"
+                    ));
+                    return Ok(());
+                }
+            }
         }
         Err(e) => return Err(e).with_context(cant_start),
     };

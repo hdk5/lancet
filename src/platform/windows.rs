@@ -92,8 +92,13 @@ pub fn requires_elevation(error: &io::Error) -> bool {
 /// Starts a program that asks for administrator rights as Explorer would: Windows shows its
 /// consent prompt, then starts it elevated, in `dir`. The official launcher runs elevated itself
 /// and starts the game through the shell. Declining the prompt is an error. The program doesn't
-/// share lancet's console, and inherits none of its handles.
-pub fn start_elevated(program: &OsStr, args: &[OsString], dir: &Path) -> io::Result<Process> {
+/// share lancet's console, and inherits none of its handles. `None` if it started but Windows
+/// gave no handle to watch it by, as when the shell passes the program on.
+pub fn start_elevated(
+    program: &OsStr,
+    args: &[OsString],
+    dir: &Path,
+) -> io::Result<Option<Process>> {
     let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
     let file = wide(program);
     let params = wide(&command_line(args));
@@ -120,19 +125,15 @@ pub fn start_elevated(program: &OsStr, args: &[OsString], dir: &Path) -> io::Res
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(Process(info.hProcess))
+    Ok((!info.hProcess.is_null()).then_some(Process(info.hProcess)))
 }
 
-/// A program started by [`start_elevated`].
+/// A program started by [`start_elevated`], by its process handle.
 pub struct Process(HANDLE);
 
 impl Process {
     /// Its exit code, if it has exited.
     pub fn try_wait(&mut self) -> io::Result<Option<u32>> {
-        // Without a handle, as when the shell passed the program on, there's nothing to watch.
-        if self.0.is_null() {
-            return Ok(None);
-        }
         // SAFETY: a process handle of ours, open until drop; a timeout of 0 doesn't block.
         if unsafe { WaitForSingleObject(self.0, 0) } != WAIT_OBJECT_0 {
             return Ok(None);
@@ -148,10 +149,8 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: closing our own handle once.
-            unsafe { CloseHandle(self.0) };
-        }
+        // SAFETY: closing our own handle once.
+        unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -270,7 +269,9 @@ mod tests {
         // cmd.exe needs no administrator rights, so the shell starts it without a prompt.
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
         let args: Vec<OsString> = ["/c", "exit", "3"].map(OsString::from).into();
-        let mut process = start_elevated(cmd.as_os_str(), &args, &std::env::temp_dir()).unwrap();
+        let mut process = start_elevated(cmd.as_os_str(), &args, &std::env::temp_dir())
+            .unwrap()
+            .expect("a handle for cmd.exe");
         let started = std::time::Instant::now();
         let code = loop {
             if let Some(code) = process.try_wait().unwrap() {
