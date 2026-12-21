@@ -114,22 +114,15 @@ Then the line is split into words at spaces, and quotes keep spaces inside one. 
 
 The game is a Windows program, so it needs Wine or Proton. lancet doesn't pick one for you: you pass it with `--commandline`. Without it, lancet runs the `.exe` directly, which works only if your system is set up to open `.exe` files with Wine.
 
-We recommend [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) with [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom). umu runs Proton the way Steam does, without needing Steam, and `PROTONPATH=GE-Proton` makes it download the latest GE-Proton by itself:
+[examples/linux](examples/linux) has a script for each of these ways to run it. Put the script next to `lancet`, make it executable with `chmod +x`, and run it instead of lancet: it passes its arguments on, as in `./arknights-ge-proton.sh --server jp`.
 
-```sh
-./lancet --commandline "env WINEPREFIX=$HOME/.arknights GAMEID=0 PROTONPATH=GE-Proton umu-run %command%"
-```
+- **[umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) with [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom)**, the easy way: [arknights-ge-proton.sh](examples/linux/arknights-ge-proton.sh). umu runs Proton the way Steam does, without needing Steam, and downloads the latest GE-Proton by itself.
+- **umu-launcher with [DWProton](https://dawn.wine/dawn-winery/dwproton)**, if you already have it for other gacha games: [arknights-dwproton.sh](examples/linux/arknights-dwproton.sh). umu doesn't download DWProton: the script uses the most recently built one in the folders Steam keeps compatibility tools in, native, Flatpak or system-wide, or the one you set as `proton` in it. It has no fixes of its own for Arknights yet, so it's there to save you a second Proton, not because it runs the game better.
+- **Wine** from your distribution: [arknights-wine.sh](examples/linux/arknights-wine.sh).
 
-The first time, run it from a terminal, as above. Before the game starts, umu downloads GE-Proton and the Steam Runtime, which takes a few minutes, and in a terminal you see the downloads and Wine's output. Started from a [launcher](#launchers), lancet's window closes a few seconds after umu starts, and nothing shows until the game appears.
+Any other Wine or Proton setup works too: each script is only lancet with a `--commandline`.
 
-Any other way works too:
-
-```sh
-./lancet --commandline "wine %command%"
-./lancet --commandline "env WINEPREFIX=$HOME/.arknights wine %command%"
-```
-
-lancet doesn't remember the command, so put it in a [launcher](#launchers).
+With umu, run the script from a terminal the first time. Before the game starts, umu downloads the Steam Runtime (and GE-Proton), which takes a few minutes, and in a terminal you see the downloads and Wine's output. Started from a [launcher](#launchers), lancet's window closes a few seconds after umu starts, and nothing shows until the game appears.
 
 lancet won't update while the game is running, and it can see the game running under Wine or Proton too.
 
@@ -141,44 +134,17 @@ A launcher should give lancet a window of its own, as double-clicking it does: t
 
 ### Windows
 
-**A shortcut:** right-click `lancet.exe`, choose "Create shortcut" (under "Show more options" on Windows 11), and name it, for example, `Arknights JP`. In its Properties, add ` --server jp` to the end of "Target". Leave "Start in" as it is: the folder with `lancet.exe`.
+**A shortcut:** right-click `lancet.exe`, choose "Create shortcut" (under "Show more options" on Windows 11), and name it, for example, `Arknights JP`. In its Properties, add ` --server jp` to the end of "Target". Leave "Start in" as it is: the folder with `lancet.exe`. Once the game is installed, give the shortcut the game's icon: "Change Icon…", then "Browse…" to `Arknights.exe` in the game's folder, such as `Arknights_JP\Arknights.exe`.
 
-**A `.bat` file** next to `lancet.exe`, such as `Arknights JP.bat`:
+Or put [make-shortcut.bat](examples/windows/make-shortcut.bat) next to `lancet.exe` and double-click it: it makes the same shortcut, `Arknights JP`, with `--server jp`, and with the game's icon if the game is installed. Run it again after the install to get the icon. Change the name, options and icon at its top for another server.
 
-```bat
-@start "" /d "%~dp0" "%~dp0lancet.exe" --server jp
-```
-
-`start` opens a new window for lancet and lets the `.bat` file's window close. Without it, lancet would share that window and keep it open until the game exits.
+**A `.bat` file** next to `lancet.exe`: [arknights-jp.bat](examples/windows/arknights-jp.bat). `start` opens a new window for lancet and lets the `.bat` file's window close. Without it, lancet would share that window and keep it open until the game exits.
 
 ### Linux
 
-**A desktop entry** puts it in the application menu of GNOME, KDE Plasma, Xfce, Cinnamon and other desktops. Save it as `~/.local/share/applications/arknights-jp.desktop`:
+**A shell script:** one of the scripts from [Linux](#linux). Each ends with `exec`, which makes lancet take the script's place, so in a terminal window opened just for the script, it closes that window when the game starts. Run from a shell you keep using, it stays until the game exits, as lancet itself does. For one script per server, copy it and add `--server` to the `lancet` line of each copy.
 
-```ini
-[Desktop Entry]
-Type=Application
-Name=Arknights JP
-Exec=/home/you/Games/lancet --server jp
-Path=/home/you/Games
-Terminal=true
-Categories=Game;
-```
-
-`Path` is the folder lancet runs in, and `Terminal=true` opens a terminal window for lancet's progress that closes when the game starts. There's no shell, so paths must be absolute (`~` and `$HOME` don't work), and a `%` is written `%%`. With the command from [Linux](#linux), best used once from a terminal first:
-
-```ini
-Exec=/home/you/Games/lancet --server jp --commandline "env WINEPREFIX=/home/you/.arknights GAMEID=0 PROTONPATH=GE-Proton umu-run %%command%%"
-```
-
-**A shell script** next to `lancet`, such as `arknights-jp.sh`, made executable with `chmod +x`:
-
-```sh
-#!/bin/sh
-cd "$(dirname "$0")" && exec ./lancet --server jp "$@"
-```
-
-`exec` makes lancet take the script's place, so in a terminal window opened just for the script, it closes that window when the game starts. Run from a shell you keep using, it stays until the game exits, as lancet itself does.
+**A desktop entry** puts it in the application menu of GNOME, KDE Plasma, Xfce, Cinnamon and other desktops: [arknights-jp.desktop](examples/linux/arknights-jp.desktop), which starts one of those scripts with `--server jp`. `Terminal=true` opens a terminal window for lancet's progress that closes when the game starts. With umu, run the script once from a terminal first.
 
 ## When it stops with an error
 
