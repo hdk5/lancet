@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 
-use crate::commands;
-use crate::server::Server;
+use crate::core::{self, Server};
 
 #[derive(Parser)]
 #[command(
@@ -64,8 +63,8 @@ pub enum Command {
 }
 
 /// What to run for the command given; without one, the default.
-pub fn to_command(command: Option<Command>) -> commands::Command {
-    use commands::Command as Core;
+pub fn to_command(command: Option<Command>) -> core::Command {
+    use core::Command as Core;
     match command {
         None => Core::Default,
         Some(Command::Install) => Core::Install,

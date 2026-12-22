@@ -2,13 +2,13 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use rustix::process::{getpid, getsid, setsid};
+use rustix::process::setsid;
 
 /// The user's locale from the environment, such as `ja_JP.UTF-8`.
 pub fn user_locale() -> Option<String> {
@@ -33,13 +33,6 @@ pub fn detach(command: &mut Command) -> &mut Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-}
-
-/// Whether lancet runs in a terminal of its own, which closes when lancet exits: as when a file
-/// manager or a desktop entry opens a terminal window just for lancet. lancet then leads the
-/// terminal's session; started from a shell, the shell does.
-pub fn console_is_own() -> bool {
-    io::stdin().is_terminal() && getsid(None).is_ok_and(|sid| sid == getpid())
 }
 
 /// The process IDs and executables of running processes, as far as the current user may see
@@ -105,7 +98,7 @@ mod tests {
 
     use std::os::unix::fs::symlink;
 
-    use crate::test_util::test_target;
+    use crate::core::test_util::test_target;
 
     #[test]
     fn free_space_of_temp() {

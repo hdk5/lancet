@@ -1,20 +1,17 @@
-//! The command-line interface, and the only part of lancet that deals with the console: it reads
-//! the options, words and shows what the work reports, and turns errors into exit codes.
+//! The command-line interface: it reads the options, words and shows what `core` reports, and
+//! turns errors into exit codes. Everything between lancet and its user is here.
 
 mod args;
 mod progress;
 mod text;
+mod window;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::commands::{self, Options};
-use crate::error::Error;
-use crate::location::FolderSource;
-use crate::platform;
-use crate::server::ServerSource;
+use crate::core::{self, Error, FolderSource, Options, ServerSource};
 use args::{Args, to_command};
 use progress::Console;
 
@@ -41,9 +38,9 @@ pub fn main() -> ExitCode {
         commandline: args.commandline,
         // Run from a shell, whose terminal stays open: like any program started there, the game
         // shares it. Otherwise lancet's window closes when it exits, as after a double-click.
-        foreground: io::stdin().is_terminal() && !platform::console_is_own(),
+        foreground: io::stdin().is_terminal() && !window::is_own(),
     };
-    let Err(e) = commands::run(to_command(args.command), &options, &console) else {
+    let Err(e) = core::run(to_command(args.command), &options, &console) else {
         return ExitCode::SUCCESS;
     };
     // A closed output is ignored, as in `progress`.
@@ -72,7 +69,7 @@ fn is_usage(e: &Error) -> bool {
 /// After an error, when lancet's window closes as it exits (started by double-clicking it or
 /// from a shortcut): keeps it open long enough to read the error.
 fn pause_if_own_console() {
-    if platform::console_is_own() {
+    if window::is_own() {
         let _ = write!(io::stderr(), "Press Enter to exit");
         let _ = io::stdin().read_line(&mut String::new());
     }
@@ -82,8 +79,7 @@ fn pause_if_own_console() {
 mod tests {
     use super::*;
 
-    use crate::launch::CommandlineError;
-    use crate::server::Server;
+    use crate::core::{CommandlineError, Server};
 
     #[test]
     fn usage_errors() {

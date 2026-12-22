@@ -7,10 +7,10 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::download::tmp_path;
-use crate::error::{FileAction, FileError, file_error};
-use crate::plan::GameFile;
-use crate::report::{Event, Report};
+use crate::core::download::tmp_path;
+use crate::core::error::{FileAction, FileError, file_error};
+use crate::core::plan::GameFile;
+use crate::core::report::{Event, Report};
 
 /// How long to keep retrying a rename or a delete that another program blocks.
 const RETRY_FOR: Duration = Duration::from_secs(10);
@@ -153,7 +153,7 @@ fn clear_readonly(path: &Path, meta: &Metadata) {
 mod tests {
     use super::*;
 
-    use crate::test_util::{Recorder, test_target};
+    use crate::core::test_util::{Recorder, test_target};
 
     /// `path` with the system's separator.
     fn sep(path: &str) -> String {

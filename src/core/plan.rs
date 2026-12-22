@@ -6,9 +6,9 @@ use std::fs;
 use std::num::ParseIntError;
 use std::path::{MAIN_SEPARATOR_STR, Path};
 
-use crate::api::FileEntry;
-use crate::download::tmp_path;
-use crate::metadata;
+use crate::core::api::FileEntry;
+use crate::core::download::tmp_path;
+use crate::core::metadata;
 
 /// What's wrong with a list of the game's files: an entry of it, by its path in the list.
 #[derive(Debug)]
@@ -256,7 +256,7 @@ pub fn damaged(dir: &Path) -> Option<Damage> {
 mod tests {
     use super::*;
 
-    use crate::test_util::{test_game, test_target};
+    use crate::core::test_util::{test_game, test_target};
 
     #[test]
     fn pre_launch_check() {

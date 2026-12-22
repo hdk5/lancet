@@ -1,27 +1,12 @@
 //! lancet: minimal launcher and updater for the Arknights PC client.
 //!
-//! `console` is everything between lancet and its user: the command line, all wording, the
-//! progress line and the exit code. The other modules do the work. They know nothing of the
-//! console, and tell it what happens as `report` events and `error` types, which carry facts
-//! rather than text.
+//! `core` does the work: it finds, installs, updates and starts the game. It knows nothing of who
+//! uses it, and tells them what happens as typed events and errors. `cli` is the command line on
+//! top of it. It uses only what `core` lists as its interface, and `core` uses nothing of `cli`.
 
-mod api;
-mod commands;
-mod commit;
-mod console;
-mod download;
-mod error;
-mod launch;
-mod location;
-mod lock;
-mod metadata;
-mod plan;
-mod platform;
-mod report;
-mod server;
-#[cfg(test)]
-mod test_util;
+mod cli;
+mod core;
 
 fn main() -> std::process::ExitCode {
-    console::main()
+    cli::main()
 }

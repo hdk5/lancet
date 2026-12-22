@@ -4,11 +4,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, FileAction, Result, file_error};
-use crate::lock::LOCK_FILE;
-use crate::metadata::{self, State};
-use crate::report::{Event, Report};
-use crate::server::{Server, ServerSource};
+use crate::core::error::{Error, FileAction, Result, file_error};
+use crate::core::lock::LOCK_FILE;
+use crate::core::metadata::{self, State};
+use crate::core::report::{Event, Report};
+use crate::core::server::{Server, ServerSource};
 
 /// Files that don't count when deciding whether a folder is empty, in
 /// lowercase.
@@ -145,7 +145,7 @@ fn is_empty_dir(dir: &Path, exe: Option<&Path>) -> Result<bool> {
 mod tests {
     use super::*;
 
-    use crate::test_util::{Recorder, test_game, test_target};
+    use crate::core::test_util::{Recorder, test_game, test_target};
 
     #[test]
     fn discovery_and_new_location() {
@@ -162,7 +162,7 @@ mod tests {
             check_folder(&folder, en, &ServerSource::Default)
         };
 
-        // Without --path: the current directory, then Arknights_XX in it.
+        // Without a path: the current directory, then Arknights_XX in it.
         assert_eq!(
             candidates(None, &cwd, en),
             [cwd.clone(), cwd.join("Arknights_EN")]
@@ -173,7 +173,7 @@ mod tests {
         fs::write(cwd.join("lancet.exe"), "").unwrap();
         assert_eq!(dir(None, en), (cwd.join("Arknights_EN"), None));
         assert_eq!(source(None), FolderSource::Default);
-        // With --path: that folder, if it's empty apart from the ignored files.
+        // With a path: that folder, if it's empty apart from the ignored files.
         let target = cwd.join("target");
         fs::create_dir(&target).unwrap();
         for name in ["desktop.ini", "Thumbs.db", ".DS_Store", ".lancet-lock"] {
@@ -196,7 +196,7 @@ mod tests {
             matches!(&err, Error::FolderInUse { dir, .. } if *dir == target),
             "{err:?}"
         );
-        // A relative --path is resolved against the current directory.
+        // A relative path is resolved against the current directory.
         assert_eq!(dir(Some(Path::new("new")), en), (cwd.join("new"), None));
 
         // An incomplete install in Arknights_EN is found, even with other files in it.
@@ -216,7 +216,7 @@ mod tests {
         // With two complete ones, the first in candidate order, with a warning.
         metadata::write_config(&sub, "Arknights_EN", &game).unwrap();
         assert_eq!(dir(None, en), (cwd.clone(), Some(State::Complete)));
-        // --path checks only that folder.
+        // A path given: only that folder is checked.
         assert_eq!(dir(Some(&sub), en), (sub.clone(), Some(State::Complete)));
         assert_eq!(source(Some(&sub)), FolderSource::Given);
         fs::remove_dir_all(&cwd).unwrap();

@@ -7,11 +7,11 @@ use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, FileAction, Result, file_error};
-use crate::metadata;
-use crate::platform;
-use crate::report::{Event, Report};
-use crate::server::Server;
+use crate::core::error::{Error, FileAction, Result, file_error};
+use crate::core::metadata;
+use crate::core::platform;
+use crate::core::report::{Event, Report};
+use crate::core::server::Server;
 
 /// How long to watch the game after starting it for an immediate failure.
 const LAUNCH_WAIT: Duration = Duration::from_secs(3);
@@ -252,7 +252,7 @@ mod tests {
     use std::fs;
     use std::process::{Child, Command, Stdio};
 
-    use crate::test_util::{Recorder, test_target};
+    use crate::core::test_util::{Recorder, test_target};
 
     #[cfg(windows)]
     fn detached(commandline: Option<&str>) -> Launch<'_> {

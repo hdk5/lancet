@@ -4,22 +4,22 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::api::{
+use crate::core::api::{
     GameConfig, Release, api_get, fetch_file_list, fetch_manifest, read_launcher_version,
 };
-use crate::commit::{delete_files, replace_files};
-use crate::download::{download_all, tmp_path};
-use crate::error::{Error, FileAction, FileList, Result, file_error};
-use crate::launch::{Launch, check_commandline, game_running, launch_installed};
-use crate::location::{Folder, check_folder, install_folder};
-use crate::lock;
-use crate::metadata::{self, State};
-use crate::plan::{
+use crate::core::commit::{delete_files, replace_files};
+use crate::core::download::{download_all, tmp_path};
+use crate::core::error::{Error, FileAction, FileList, Result, file_error};
+use crate::core::launch::{Launch, check_commandline, game_running, launch_installed};
+use crate::core::location::{Folder, check_folder, install_folder};
+use crate::core::lock;
+use crate::core::metadata::{self, State};
+use crate::core::plan::{
     Damage, GameFile, Plan, damaged, download_size, game_files, plan, size_ok, version_cmp,
 };
-use crate::platform;
-use crate::report::{DownloadSize, Event, Report};
-use crate::server::{Server, ServerSource, choose_server};
+use crate::core::platform;
+use crate::core::report::{DownloadSize, Event, Report};
+use crate::core::server::{Server, ServerSource, choose_server};
 
 /// What to do.
 pub enum Command {
@@ -64,7 +64,7 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     };
     let path = path.as_deref();
     let (server, source) = choose_server(options.server, path, &cwd, locale.as_deref());
-    let client = crate::api::client();
+    let client = crate::core::api::client();
     let folder = install_folder(path, &cwd, server, report);
     check_folder(&folder, server, &source)?;
     let (dir, state) = (&folder.dir, folder.state);
@@ -437,9 +437,9 @@ fn apply(
 mod tests {
     use super::*;
 
-    use crate::api::{Cdn, FileEntry, Manifest};
-    use crate::launch::CommandlineError;
-    use crate::test_util::{Recorder, crc, serve_names, test_game, test_target};
+    use crate::core::api::{Cdn, FileEntry, Manifest};
+    use crate::core::launch::CommandlineError;
+    use crate::core::test_util::{Recorder, crc, serve_names, test_game, test_target};
 
     #[test]
     fn mismatches_stop_before_any_request() {
@@ -520,7 +520,7 @@ mod tests {
         let plan = plan(&files, &old, &dir);
         assert_eq!(plan.download.len(), 2);
 
-        let client = crate::api::test_client();
+        let client = crate::core::api::test_client();
         let downloaded = apply(
             &client,
             Server::EN,
@@ -606,7 +606,7 @@ mod tests {
         };
         let files = game_files(&release.manifest.file).unwrap();
         let plan = plan(&files, &[], &dir);
-        let client = crate::api::test_client();
+        let client = crate::core::api::test_client();
         let game = test_game();
         apply(
             &client,

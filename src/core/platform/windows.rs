@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
 use windows_sys::Win32::System::Console::{
-    GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -191,14 +191,6 @@ fn command_line(args: &[OsString]) -> OsString {
         line.push(u16::from(b'"'));
     }
     OsString::from_wide(&line)
-}
-
-/// Whether lancet is the only process using its console: then the window closes when lancet exits,
-/// as when lancet.exe is started by double-clicking it.
-pub fn console_is_own() -> bool {
-    let mut pids = [0u32; 2];
-    // SAFETY: the buffer and its length match; returns how many processes share the console.
-    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
 }
 
 /// The process IDs and executables of running processes, as far as the current user may see

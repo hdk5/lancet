@@ -5,15 +5,11 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::api::{Address, FeedError, ReplyProblem, RequestError};
-use crate::download::DownloadError;
-use crate::error::{Error, FileAction, FileError, FileList};
-use crate::launch::{CommandlineError, quote_word};
-use crate::location::Folder;
-use crate::metadata::{MANIFEST_FILE, State};
-use crate::plan::{Damage, EntryProblem, FileListError, PathProblem};
-use crate::report::{DownloadSize, Event};
-use crate::server::{Server, ServerSource};
+use crate::core::{
+    Address, CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event,
+    FeedError, FileAction, FileError, FileList, FileListError, Folder, MANIFEST_FILE, PathProblem,
+    ReplyProblem, RequestError, Server, ServerSource, State, quote_word,
+};
 
 /// How many of the files that couldn't be downloaded an error names.
 const FAILED_SHOWN: usize = 10;
@@ -550,9 +546,7 @@ mod tests {
 
     use ureq::http::StatusCode;
 
-    use crate::download::FailedDownload;
-    use crate::launch::split_words;
-    use crate::location::FolderSource;
+    use crate::core::{FailedDownload, FolderSource, split_words};
 
     #[test]
     fn sizes() {

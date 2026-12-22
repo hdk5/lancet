@@ -10,9 +10,9 @@ use serde::de::DeserializeOwned;
 use ureq::http::StatusCode;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-use crate::error::{Error, Result};
-use crate::report::{Event, Report};
-use crate::server::Server;
+use crate::core::error::{Error, Result};
+use crate::core::report::{Event, Report};
+use crate::core::server::Server;
 
 /// The salt the official launcher signs API requests with.
 const SALT: &str = "DE7108E9B2842FD460F4777702727869";
@@ -433,7 +433,7 @@ fn auth_header(tag: &str, version: &str, time: u64) -> String {
 mod tests {
     use super::*;
 
-    use crate::test_util::{Recorder, serve};
+    use crate::core::test_util::{Recorder, serve};
 
     #[test]
     fn api_replies() {

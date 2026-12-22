@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::location::find_installs;
+use crate::core::location::find_installs;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Server {
@@ -141,8 +141,8 @@ mod tests {
 
     use std::fs;
 
-    use crate::metadata;
-    use crate::test_util::{test_game, test_target};
+    use crate::core::metadata;
+    use crate::core::test_util::{test_game, test_target};
 
     #[test]
     fn server_from_installs() {
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(choose_in("ko-KR").0, Server::KR);
         assert_eq!(choose_in("en-US").0, Server::JP);
 
-        // With --path, only that folder counts: its metadata decides.
+        // With a path given, only that folder counts: its metadata decides.
         assert_eq!(choose_server(None, Some(&kr), &cwd, None).0, Server::KR);
         let empty = cwd.join("empty");
         assert_eq!(

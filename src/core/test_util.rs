@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::thread;
 
-use crate::api::GameConfig;
+use crate::core::api::GameConfig;
 
 pub fn test_game() -> GameConfig {
     GameConfig {
@@ -52,16 +52,16 @@ impl Recorder {
     }
 }
 
-impl crate::report::Report for Recorder {
-    fn event(&self, event: crate::report::Event<'_>) {
-        if let crate::report::Event::RequestRetry { .. } = event {
+impl crate::core::report::Report for Recorder {
+    fn event(&self, event: crate::core::report::Event<'_>) {
+        if let crate::core::report::Event::RequestRetry { .. } = event {
             self.request_retries
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
-    fn progress(&self, progress: crate::report::Progress) {
-        use crate::report::Progress;
+    fn progress(&self, progress: crate::core::report::Progress) {
+        use crate::core::report::Progress;
         use std::sync::atomic::Ordering;
         match progress {
             Progress::Bytes(n) => self.bytes.fetch_add(n as i64, Ordering::Relaxed),

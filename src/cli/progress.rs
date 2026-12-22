@@ -10,7 +10,7 @@ use std::time::Duration;
 use indicatif::{BinaryBytes, ProgressBar, ProgressStyle};
 
 use super::text::{self, Kind};
-use crate::report::{Event, Progress, Report};
+use crate::core::{Event, Progress, Report};
 
 pub struct Console {
     verbose: bool,

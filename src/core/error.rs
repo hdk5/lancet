@@ -1,17 +1,17 @@
-//! What can go wrong, as facts. None of these types has a text of its own: the wording is in
-//! `console::text`.
+//! What can go wrong, as facts. None of these types has a text of its own: wording them is up
+//! to the interface.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use crate::api::{Address, RequestError};
-use crate::download::FailedDownload;
-use crate::launch::CommandlineError;
-use crate::location::FolderSource;
-use crate::plan::{Damage, FileListError};
-use crate::server::{Server, ServerSource};
+use crate::core::api::{Address, RequestError};
+use crate::core::download::FailedDownload;
+use crate::core::launch::CommandlineError;
+use crate::core::location::FolderSource;
+use crate::core::plan::{Damage, FileListError};
+use crate::core::server::{Server, ServerSource};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

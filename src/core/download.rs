@@ -11,10 +11,10 @@ use std::time::Duration;
 use ureq::http::StatusCode;
 use ureq::http::header::{CONTENT_RANGE, RANGE};
 
-use crate::api::Cdn;
-use crate::error::{Error, FileAction, FileError, Result, file_error};
-use crate::plan::GameFile;
-use crate::report::{Event, Progress, Report};
+use crate::core::api::Cdn;
+use crate::core::error::{Error, FileAction, FileError, Result, file_error};
+use crate::core::plan::GameFile;
+use crate::core::report::{Event, Progress, Report};
 
 /// For each download attempt, whether to use the backup CDN: 4 tries on the primary,
 /// 3 on the backup, then 3 more on the primary, like the official launcher.
@@ -433,8 +433,8 @@ fn hash_file_into(digest: &mut crc64fast::Digest, path: &Path) -> io::Result<()>
 mod tests {
     use super::*;
 
-    use crate::commit::replace_files;
-    use crate::test_util::{Recorder, crc, serve, serve_names, test_target};
+    use crate::core::commit::replace_files;
+    use crate::core::test_util::{Recorder, crc, serve, serve_names, test_target};
 
     #[test]
     fn files_already_in_place_are_skipped() {
@@ -451,7 +451,7 @@ mod tests {
         };
         fs::write(dir.join("x.dll"), b"abc").unwrap();
         fs::write(dir.join("x.dll.tmp"), b"a").unwrap();
-        let client = crate::api::test_client();
+        let client = crate::core::api::test_client();
         let report = Recorder::default();
         let go = AtomicBool::new(false);
         download(&client, &nowhere, "/s", &file, &dir, &go, &report).unwrap();
@@ -482,7 +482,7 @@ mod tests {
     /// One download attempt, with progress recorded and ignored.
     fn fetch(url: &str, target: &Path, file: &GameFile) -> Result<(), DownloadError> {
         let go = AtomicBool::new(false);
-        let client = crate::api::test_client();
+        let client = crate::core::api::test_client();
         download_once(&client, url, target, file, &go, &Recorder::default())
     }
 
@@ -632,7 +632,7 @@ mod tests {
         let all: Vec<&GameFile> = files.iter().collect();
         let started = std::time::Instant::now();
         let err = download_all(
-            &crate::api::test_client(),
+            &crate::core::api::test_client(),
             &nowhere,
             "/s",
             &all,
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn downloads_many_files_in_parallel() {
-        let client = crate::api::test_client();
+        let client = crate::core::api::test_client();
         let dir = test_target("parallel").parent().unwrap().to_path_buf();
         let host = serve_names();
         let cdn = Cdn {
@@ -682,14 +682,14 @@ mod tests {
     /// Runs only when `LANCET_LIVE_TESTS` is set, since it needs the network.
     #[test]
     fn live_download() {
-        use crate::api::{GameConfig, api_get, fetch_manifest};
-        use crate::plan::game_files;
-        use crate::server::Server;
+        use crate::core::api::{GameConfig, api_get, fetch_manifest};
+        use crate::core::plan::game_files;
+        use crate::core::server::Server;
 
         if std::env::var_os("LANCET_LIVE_TESTS").is_none() {
             return;
         }
-        let client = crate::api::test_client();
+        let client = crate::core::api::test_client();
         for server in Server::ALL {
             let game: GameConfig = api_get(
                 &client,

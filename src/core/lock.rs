@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::error::{Error, FileAction, Result, file_error};
+use crate::core::error::{Error, FileAction, Result, file_error};
 
 /// The lock file, in the install folder. Its existence alone means nothing: only an open handle
 /// to it holds the lock.
@@ -84,7 +84,7 @@ fn open_exclusive(path: &Path) -> io::Result<Option<File>> {
 mod tests {
     use super::*;
 
-    use crate::test_util::test_target;
+    use crate::core::test_util::test_target;
 
     #[test]
     fn one_holder() {

@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::api::{FileEntry, GameConfig};
-use crate::error::{FileAction, FileError, file_error};
+use crate::core::api::{FileEntry, GameConfig};
+use crate::core::error::{FileAction, FileError, file_error};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const CONFIG_FILE: &str = "game-launcher-config.json";
@@ -256,7 +256,7 @@ fn read_object(path: &Path) -> Option<Map<String, Value>> {
 /// renamed over `path`, so `path` is always either the old file or the new one. The temporary
 /// file is `<path>.tmp`, as the official launcher names its own; the two never run at once.
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), FileError> {
-    let tmp = crate::download::tmp_path(path);
+    let tmp = crate::core::download::tmp_path(path);
     let write = || -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(value)?;
         let mut file = fs::File::create(&tmp)?;
@@ -264,7 +264,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), FileError> {
         file.sync_all()
     };
     write().map_err(file_error(FileAction::Write, &tmp))?;
-    crate::commit::replace(&tmp, path).map_err(file_error(FileAction::Write, path))
+    crate::core::commit::replace(&tmp, path).map_err(file_error(FileAction::Write, path))
 }
 
 #[cfg(test)]
@@ -278,7 +278,7 @@ mod tests {
     fn matches_official_files() {
         let dir = std::env::temp_dir().join(format!("lancet-metadata-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let game = crate::test_util::test_game();
+        let game = crate::core::test_util::test_game();
         let files = [FileEntry {
             path: "//Arknights.exe".into(),
             hash: "7513237676524996302".into(),

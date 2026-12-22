@@ -1,15 +1,15 @@
 //! How the work reports what it's doing: as events that carry facts. The caller decides which of
-//! them to show, and how; `console` does it for the command line.
+//! them to show, and how.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::api::{FeedError, RequestError};
-use crate::download::DownloadError;
-use crate::error::Error;
-use crate::location::Folder;
-use crate::plan::Damage;
-use crate::server::{Server, ServerSource};
+use crate::core::api::{FeedError, RequestError};
+use crate::core::download::DownloadError;
+use crate::core::error::Error;
+use crate::core::location::Folder;
+use crate::core::plan::Damage;
+use crate::core::server::{Server, ServerSource};
 
 /// Something that happened, or is about to.
 pub enum Event<'a> {
