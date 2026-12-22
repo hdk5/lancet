@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::error::UsageError;
 use crate::metadata;
 use crate::platform;
 use crate::report::Report;
@@ -176,6 +177,15 @@ fn launch_argv(exe: &Path, params: &[String], commandline: &str) -> Result<Vec<O
         .into_iter()
         .map(OsString::from)
         .collect())
+}
+
+/// Checks that `--commandline` can be split into words, so a mistake in it shows before an install
+/// or update rather than after. It's checked with the install folder `dir` in it, since a quote in
+/// the folder's name can matter too; the executable's name may not be known yet.
+pub fn check_commandline(dir: &Path, commandline: &str) -> Result<()> {
+    launch_argv(&dir.join("game.exe"), &[], commandline)
+        .map(drop)
+        .map_err(|e| UsageError(format!("{e:#}")).into())
 }
 
 /// `word` in double quotes, so [`split_words`] gives it back whole. A double quote in it is
@@ -505,6 +515,21 @@ mod tests {
         let argv = launch_argv(odd, &params, "run %command%").unwrap();
         let odd = odd.as_os_str().to_owned();
         assert_eq!(argv, ["run".into(), odd, "".into(), "a 'b' \"c\"".into()]);
+
+        // The early check finds the same mistakes, as usage errors. A quote in the folder's name
+        // counts where it ends a quoted argument.
+        let check = |dir: &str, cmd| check_commandline(Path::new(dir), cmd);
+        check("/games", "sh -c 'gamemoderun %command%'").unwrap();
+        check("/it's", "umu-run %command%").unwrap();
+        for (dir, bad) in [
+            ("/games", "\"umu-run %command%"),
+            ("/games", "-a 'b"),
+            ("/it's", "sh -c 'gamemoderun %command%'"),
+        ] {
+            let err = check(dir, bad).unwrap_err();
+            assert!(err.is::<UsageError>(), "{err:#}");
+            assert_eq!(err.to_string(), "--commandline has an unclosed quote");
+        }
 
         // The line lancet shows splits back into the same words.
         let words = ["sh", "-c", r#"printf "%s" "/a b/x.exe""#, "", "it's"];

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::api::{GameConfig, Release, api_get, fetch_file_list, fetch_manifest};
 use crate::commit::{delete_files, replace_files};
 use crate::download::{download_all, tmp_path};
-use crate::launch::{game_running, launch_installed};
+use crate::launch::{check_commandline, game_running, launch_installed};
 use crate::location::{check_folder, install_dir};
 use crate::lock;
 use crate::metadata::{self, State};
@@ -64,6 +64,10 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     let (dir, state) = install_dir(path, &cwd, server, report)?;
     let usage = options.server.is_some() || path.is_some();
     check_folder(&dir, state, server, &why, usage)?;
+    let commandline = options.commandline.as_deref();
+    if let Some(commandline) = commandline {
+        check_commandline(&dir, commandline)?;
+    }
     let found = state.is_some();
     let not_found = || {
         anyhow!(
@@ -89,7 +93,6 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     if writes && found {
         lock::hold(&dir)?;
     }
-    let commandline = options.commandline.as_deref();
     match command {
         Command::Default => {
             install_or_update(&client, server, &dir, state, true, report)?;
@@ -450,6 +453,23 @@ mod tests {
         // Mixed metadata: whichever server is chosen, the other one's metadata disagrees.
         metadata::write_manifest(&dir, "Arknights_KR", &test_game(), &[]).unwrap();
         let err = run_with(None, &dir);
+        assert!(err.is::<UsageError>(), "{err:#}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_commandline_stops_before_any_request() {
+        let dir = test_target("bad-commandline")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let options = Options {
+            path: Some(dir.clone()),
+            commandline: Some("\"umu-run %command%".into()),
+            ..Default::default()
+        };
+        // Status, which reports a failed request without failing: only the check gives an error.
+        let err = run(Command::Status, &options, &Recorder::default()).unwrap_err();
         assert!(err.is::<UsageError>(), "{err:#}");
         fs::remove_dir_all(&dir).unwrap();
     }
