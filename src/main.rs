@@ -20,6 +20,7 @@ mod server;
 #[cfg(test)]
 mod test_util;
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -120,7 +121,8 @@ fn main() -> ExitCode {
     let Err(e) = commands::run(to_command(args.command), &options, &console) else {
         return ExitCode::SUCCESS;
     };
-    eprintln!("Error: {e:#}");
+    // A closed output is ignored, as in `console`.
+    let _ = writeln!(std::io::stderr(), "Error: {e:#}");
     // Options that don't fit the folder, as for clap's own errors.
     let code = match e.is::<UsageError>() {
         true => ExitCode::from(2),
@@ -134,7 +136,7 @@ fn main() -> ExitCode {
 /// from a shortcut): keeps it open long enough to read the error.
 fn pause_if_own_console() {
     if platform::console_is_own() {
-        eprint!("Press Enter to exit");
+        let _ = write!(std::io::stderr(), "Press Enter to exit");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 }

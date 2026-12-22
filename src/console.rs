@@ -1,6 +1,7 @@
 //! Shows events in the console: messages as lines, a download as one
 //! progress line redrawn in place, or a plain line every 5 seconds when output isn't a terminal.
 
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,14 +33,15 @@ impl Console {
         }
     }
 
-    /// Prints a line without breaking the progress line.
+    /// Prints a line without breaking the progress line. A closed output, such as a pipe whose
+    /// reader has exited, is ignored, where `println!` would panic: the work goes on.
     fn print(&self, line: &str, to_stderr: bool) {
         let print = || {
-            if to_stderr {
-                eprintln!("{line}");
+            let _ = if to_stderr {
+                writeln!(io::stderr(), "{line}")
             } else {
-                println!("{line}");
-            }
+                writeln!(io::stdout(), "{line}")
+            };
         };
         match &*self.download.lock().unwrap() {
             Some(d) => d.bar.suspend(print),
@@ -116,7 +118,8 @@ fn report_periodically(bar: &ProgressBar, finished: &AtomicBool) {
         ticks += 1;
         if ticks % 50 == 0 && !finished.load(Ordering::Relaxed) {
             let (done, total) = (bar.position(), bar.length().unwrap_or(0));
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "{}% {} / {}, {}/s, {}",
                 (done * 100).checked_div(total).unwrap_or(100),
                 BinaryBytes(done),
