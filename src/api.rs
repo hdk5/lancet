@@ -18,6 +18,10 @@ const SALT: &str = "DE7108E9B2842FD460F4777702727869";
 /// The official launcher's version sent in signed requests when its update feed can't be read.
 const FALLBACK_LAUNCHER_VERSION: &str = "1.8.1";
 
+/// How long reading the update feed may take in all. It's only for the version above, so a slow
+/// connection shouldn't hold everything else up.
+const FEED_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The official launcher's current version, once read from its update feed.
 static LAUNCHER_VERSION: OnceLock<String> = OnceLock::new();
 
@@ -218,12 +222,8 @@ fn unix_time() -> u64 {
 /// read, requests carry `FALLBACK_LAUNCHER_VERSION`.
 pub fn read_launcher_version(client: &ureq::Agent, server: Server, report: &dyn Report) {
     let url = server.launcher_feed();
-    let version = client
-        .get(url)
-        .call()
-        .and_then(|mut response| response.body_mut().read_to_string())
-        .map_err(anyhow::Error::from)
-        .and_then(|feed| feed_version(&feed).context("no version in it"));
+    let version =
+        read_feed(client, url).and_then(|feed| feed_version(&feed).context("no version in it"));
     match version {
         Ok(version) => {
             report.detail(&format!("Official launcher version {version}, from {url}"));
@@ -233,6 +233,16 @@ pub fn read_launcher_version(client: &ureq::Agent, server: Server, report: &dyn 
             "Couldn't read {url}, so sending launcher version {FALLBACK_LAUNCHER_VERSION}: {e:#}"
         )),
     }
+}
+
+/// The text of the update feed at `url`, if it arrives within [`FEED_TIMEOUT`].
+fn read_feed(client: &ureq::Agent, url: &str) -> Result<String> {
+    let request = client
+        .get(url)
+        .config()
+        .timeout_global(Some(FEED_TIMEOUT))
+        .build();
+    Ok(request.call()?.body_mut().read_to_string()?)
 }
 
 /// The `version:` line of a `latest.yml` feed, if it looks like a version: it goes into the
@@ -333,6 +343,17 @@ mod tests {
         for bad in ["", "files: []", "version:", "version: 1\"2", "version: a b"] {
             assert_eq!(feed_version(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_silent_feed_is_given_up_on() {
+        // Connections are accepted, but never answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/latest.yml", listener.local_addr().unwrap());
+        let started = std::time::Instant::now();
+        let err = read_feed(&test_client(), &url).unwrap_err();
+        assert!(err.to_string().contains("timeout"), "{err:#}");
+        assert!(started.elapsed() < FEED_TIMEOUT * 2);
     }
 
     /// Reads each server's real feed. Runs only when `LANCET_LIVE_TESTS` is set.

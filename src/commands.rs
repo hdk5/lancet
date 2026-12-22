@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::api::{GameConfig, Release, api_get, fetch_file_list, fetch_manifest};
+use crate::api::{
+    GameConfig, Release, api_get, fetch_file_list, fetch_manifest, read_launcher_version,
+};
 use crate::commit::{delete_files, replace_files};
 use crate::download::{download_all, tmp_path};
 use crate::launch::{check_commandline, game_running, launch_installed};
@@ -76,11 +78,6 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
         )
     };
 
-    // launch --offline never contacts the server, not even the launcher feed.
-    if !matches!(command, Command::Launch { offline: true }) {
-        crate::api::read_launcher_version(&client, server, report);
-    }
-
     if let Command::Status = command {
         return status(&client, server, &why, &dir, state, report);
     }
@@ -92,6 +89,11 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     let writes = !matches!(command, Command::Launch { offline: true });
     if writes && found {
         lock::hold(&dir)?;
+    }
+    // launch --offline never contacts the server, not even the launcher feed. The first request
+    // comes only now, so a slow one doesn't leave the window empty.
+    if !matches!(command, Command::Launch { offline: true }) {
+        read_launcher_version(&client, server, report);
     }
     match command {
         Command::Default => {
@@ -357,6 +359,7 @@ fn status(
         installed.as_deref().unwrap_or("-")
     ));
 
+    read_launcher_version(client, server, report);
     let game = match api_get::<GameConfig>(client, server, "/api/launcher/game/config") {
         Ok(game) => game,
         Err(e) => {
