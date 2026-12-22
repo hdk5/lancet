@@ -46,6 +46,9 @@ pub fn release(dir: &Path) {
 mod tests {
     use super::*;
 
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use crate::core::test_util::test_target;
 
     #[test]
@@ -61,9 +64,14 @@ mod tests {
         let other = test_target("lock-other").parent().unwrap().to_path_buf();
         assert!(open_exclusive(&other.join(LOCK_FILE)).unwrap().is_some());
         std::fs::remove_dir_all(&other).unwrap();
-        // Once given up, another holder may take it.
+        // Once given up, another holder may take it. On Linux not always at once: a program that
+        // another test is just starting has a copy of every open file until it runs.
         release(&dir);
-        assert!(open_exclusive(&dir.join(LOCK_FILE)).unwrap().is_some());
+        let given_up = Instant::now();
+        while open_exclusive(&dir.join(LOCK_FILE)).unwrap().is_none() {
+            assert!(given_up.elapsed().as_secs() < 5, "still locked");
+            thread::sleep(Duration::from_millis(10));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
