@@ -3,9 +3,9 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::process::CommandExt;
+use std::os::windows::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
@@ -132,8 +132,8 @@ pub fn start_elevated(
 pub struct Process(HANDLE);
 
 impl Process {
-    /// Its exit code, if it has exited.
-    pub fn try_wait(&mut self) -> io::Result<Option<u32>> {
+    /// How it exited, if it has.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         // SAFETY: a process handle of ours, open until drop; a timeout of 0 doesn't block.
         if unsafe { WaitForSingleObject(self.0, 0) } != WAIT_OBJECT_0 {
             return Ok(None);
@@ -143,7 +143,7 @@ impl Process {
         if unsafe { GetExitCodeProcess(self.0, &mut code) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Some(code))
+        Ok(Some(ExitStatus::from_raw(code)))
     }
 }
 
@@ -273,14 +273,14 @@ mod tests {
             .unwrap()
             .expect("a handle for cmd.exe");
         let started = std::time::Instant::now();
-        let code = loop {
-            if let Some(code) = process.try_wait().unwrap() {
-                break code;
+        let status = loop {
+            if let Some(status) = process.try_wait().unwrap() {
+                break status;
             }
             assert!(started.elapsed().as_secs() < 30, "cmd.exe didn't exit");
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
-        assert_eq!(code, 3);
+        assert_eq!(status.code(), Some(3));
         assert!(requires_elevation(&io::Error::from_raw_os_error(740)));
         assert!(!requires_elevation(&io::Error::from_raw_os_error(2)));
     }

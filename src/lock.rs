@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Error, FileAction, Result, file_error};
 
 /// The lock file, in the install folder. Its existence alone means nothing: only an open handle
 /// to it holds the lock.
@@ -25,12 +25,11 @@ pub fn hold(dir: &Path) -> Result<()> {
     let file = match open_exclusive(&path) {
         Ok(Some(file)) => file,
         Ok(None) => {
-            return Err(anyhow!(
-                "Another lancet is already working on {}.",
-                dir.display()
-            ));
+            return Err(Error::Locked {
+                dir: dir.to_path_buf(),
+            });
         }
-        Err(e) => return Err(e).with_context(|| format!("can't create {}", path.display())),
+        Err(e) => return Err(file_error(FileAction::Create, &path)(e).into()),
     };
     held.push((dir.to_path_buf(), file));
     Ok(())

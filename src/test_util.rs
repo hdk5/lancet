@@ -33,11 +33,11 @@ pub fn test_target(name: &str) -> PathBuf {
     dir.join("file")
 }
 
-/// Records reported progress and warnings, and ignores everything else.
+/// Records reported bytes and retries of requests, and ignores everything else.
 #[derive(Default)]
 pub struct Recorder {
     bytes: std::sync::atomic::AtomicI64,
-    warnings: std::sync::Mutex<Vec<String>>,
+    request_retries: std::sync::atomic::AtomicUsize,
 }
 
 impl Recorder {
@@ -46,22 +46,26 @@ impl Recorder {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed) as u64
     }
 
-    pub fn warnings(&self) -> Vec<String> {
-        self.warnings.lock().unwrap().clone()
+    pub fn request_retries(&self) -> usize {
+        self.request_retries
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 impl crate::report::Report for Recorder {
     fn event(&self, event: crate::report::Event<'_>) {
-        use crate::report::Event;
+        if let crate::report::Event::RequestRetry { .. } = event {
+            self.request_retries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn progress(&self, progress: crate::report::Progress) {
+        use crate::report::Progress;
         use std::sync::atomic::Ordering;
-        match event {
-            Event::Bytes(n) => self.bytes.fetch_add(n as i64, Ordering::Relaxed),
-            Event::BytesUndone(n) => self.bytes.fetch_sub(n as i64, Ordering::Relaxed),
-            Event::Warning(text) => {
-                self.warnings.lock().unwrap().push(text.into());
-                0
-            }
+        match progress {
+            Progress::Bytes(n) => self.bytes.fetch_add(n as i64, Ordering::Relaxed),
+            Progress::BytesUndone(n) => self.bytes.fetch_sub(n as i64, Ordering::Relaxed),
             _ => 0,
         };
     }

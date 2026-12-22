@@ -4,17 +4,34 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
-
-use crate::error::UsageError;
+use crate::error::{Error, FileAction, Result, file_error};
 use crate::lock::LOCK_FILE;
 use crate::metadata::{self, State};
-use crate::report::Report;
-use crate::server::Server;
+use crate::report::{Event, Report};
+use crate::server::{Server, ServerSource};
 
 /// Files that don't count when deciding whether a folder is empty, in
 /// lowercase.
 const IGNORED_FILES: [&str; 4] = ["desktop.ini", "thumbs.db", ".ds_store", LOCK_FILE];
+
+/// The folder a command works on.
+pub struct Folder {
+    pub dir: PathBuf,
+    pub source: FolderSource,
+    /// The state of the install in it, if there's one.
+    pub state: Option<State>,
+}
+
+/// Why a folder was chosen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderSource {
+    /// It was given as an option.
+    Given,
+    /// An install was found there.
+    Found,
+    /// It's where a new install goes.
+    Default,
+}
 
 /// An install found, and its state.
 pub struct Install {
@@ -22,7 +39,7 @@ pub struct Install {
     pub state: State,
 }
 
-/// Where an install of `server` may be: only `--path` if given, else the
+/// Where an install of `server` may be: only `path` if given, else the
 /// current directory `cwd` and its `Arknights_XX`. Nothing else is searched.
 fn candidates(path: Option<&Path>, cwd: &Path, server: Server) -> Vec<PathBuf> {
     match path {
@@ -42,78 +59,65 @@ pub fn find_installs(path: Option<&Path>, cwd: &Path, server: Server) -> Vec<Ins
         .collect()
 }
 
-/// Where the install of `server` is or goes, and its state if there's
-/// one. Of the installs found, a complete one is preferred over an incomplete one; then the
-/// first in candidate order. A new install goes into `--path`, or
-/// else `Arknights_XX` in the current directory. [`check_folder`] says whether it may be used.
-pub fn install_dir(
+/// The folder where the install of `server` is or goes. Of the installs found, a complete one is
+/// preferred over an incomplete one; then the first in candidate order. A new install goes into
+/// `path`, the folder given as an option, or else `Arknights_XX` in the current directory.
+/// [`check_folder`] says whether it may be used.
+pub fn install_folder(
     path: Option<&Path>,
     cwd: &Path,
     server: Server,
     report: &dyn Report,
-) -> Result<(PathBuf, Option<State>)> {
-    let tag = server.tag();
+) -> Folder {
     let installs = find_installs(path, cwd, server);
-    let complete: Vec<String> = installs
+    let complete: Vec<PathBuf> = installs
         .iter()
         .filter(|i| i.state == State::Complete)
-        .map(|i| i.dir.display().to_string())
+        .map(|i| i.dir.clone())
         .collect();
     if complete.len() > 1 {
-        report.warning(&format!(
-            "Several complete {tag} installs found: {}; using the first",
-            complete.join(", ")
-        ));
+        report.event(Event::SeveralInstalls {
+            server,
+            dirs: &complete,
+        });
     }
-    if let Some(install) = installs.into_iter().min_by_key(|i| i.state) {
-        return Ok((install.dir, Some(install.state)));
-    }
-    let target = match path {
-        Some(path) => cwd.join(path),
-        None => cwd.join(tag),
+    let install = installs.into_iter().min_by_key(|i| i.state);
+    let source = match (path, &install) {
+        (Some(_), _) => FolderSource::Given,
+        (None, Some(_)) => FolderSource::Found,
+        (None, None) => FolderSource::Default,
     };
-    Ok((target, None))
+    let state = install.as_ref().map(|i| i.state);
+    let dir = match (install, path) {
+        (Some(install), _) => install.dir,
+        (None, Some(path)) => cwd.join(path),
+        (None, None) => cwd.join(server.tag()),
+    };
+    Folder { dir, source, state }
 }
 
-/// Checks that the folder from [`install_dir`] may be used for `server`:
-/// none of its metadata may name another server, and a folder without an install
-/// (`state` is `None`) must be empty apart from the ignored files and lancet's own executable,
-/// so lancet can install next to itself (`--path .`). `why` says where the server
-/// came from. With `usage`, when `--server` or `--path` was given, a mismatch is a
-/// [`UsageError`].
-pub fn check_folder(
-    dir: &Path,
-    state: Option<State>,
-    server: Server,
-    why: &str,
-    usage: bool,
-) -> Result<()> {
-    let tag = server.tag();
-    if let Some(other) = metadata::tags_named(dir).into_iter().find(|t| t != tag) {
-        let other = Server::ALL
-            .into_iter()
-            .find(|s| s.tag() == other)
-            .map_or(other, |s| s.name().to_string());
-        let article = match other.starts_with(['A', 'E', 'I', 'O', 'U']) {
-            true => "an",
-            false => "a",
-        };
-        let message = format!(
-            "{} holds {article} {other} install, but the server is {} ({why})",
-            dir.display(),
-            server.name()
-        );
-        return Err(match usage {
-            true => UsageError(message).into(),
-            false => anyhow!(message),
+/// Checks that the folder from [`install_folder`] may be used for `server`, chosen for
+/// `server_source`: none of its metadata may name another server, and a folder without an
+/// install must be empty apart from the ignored files and lancet's own executable, so lancet can
+/// install next to itself.
+pub fn check_folder(folder: &Folder, server: Server, server_source: &ServerSource) -> Result<()> {
+    let dir = &folder.dir;
+    let tags = metadata::tags_named(dir);
+    if let Some(tag) = tags.into_iter().find(|t| t != server.tag()) {
+        return Err(Error::WrongServer {
+            dir: dir.clone(),
+            tag,
+            server,
+            server_source: server_source.clone(),
+            folder_source: folder.source,
         });
     }
     let exe = std::env::current_exe().ok();
-    if state.is_none() && !is_empty_dir(dir, exe.as_deref())? {
-        bail!(
-            "{} holds other files and no {tag} install; choose another folder with --path",
-            dir.display()
-        );
+    if folder.state.is_none() && !is_empty_dir(dir, exe.as_deref())? {
+        return Err(Error::FolderInUse {
+            server,
+            dir: dir.clone(),
+        });
     }
     Ok(())
 }
@@ -123,11 +127,11 @@ fn is_empty_dir(dir: &Path, exe: Option<&Path>) -> Result<bool> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e).with_context(|| format!("can't read {}", dir.display())),
+        Err(e) => return Err(file_error(FileAction::Read, dir)(e).into()),
     };
     let exe = exe.and_then(|exe| fs::canonicalize(exe).ok());
     for entry in entries {
-        let entry = entry?;
+        let entry = entry.map_err(file_error(FileAction::Read, dir))?;
         let name = entry.file_name().to_string_lossy().to_lowercase();
         let is_exe = || exe.is_some() && fs::canonicalize(entry.path()).ok() == exe;
         if !IGNORED_FILES.contains(&name.as_str()) && !is_exe() {
@@ -148,7 +152,15 @@ mod tests {
         let cwd = test_target("location").parent().unwrap().to_path_buf();
         let quiet = Recorder::default();
         let en = Server::EN;
-        let dir = |path: Option<&Path>, server| install_dir(path, &cwd, server, &quiet).unwrap();
+        let dir = |path: Option<&Path>, server| {
+            let folder = install_folder(path, &cwd, server, &quiet);
+            (folder.dir, folder.state)
+        };
+        let source = |path| install_folder(path, &cwd, en, &quiet).source;
+        let check = |dir: &Path| {
+            let folder = install_folder(Some(dir), &cwd, en, &quiet);
+            check_folder(&folder, en, &ServerSource::Default)
+        };
 
         // Without --path: the current directory, then Arknights_XX in it.
         assert_eq!(
@@ -160,6 +172,7 @@ mod tests {
         // Nothing found: a new Arknights_EN, even when the current directory holds other files.
         fs::write(cwd.join("lancet.exe"), "").unwrap();
         assert_eq!(dir(None, en), (cwd.join("Arknights_EN"), None));
+        assert_eq!(source(None), FolderSource::Default);
         // With --path: that folder, if it's empty apart from the ignored files.
         let target = cwd.join("target");
         fs::create_dir(&target).unwrap();
@@ -167,7 +180,8 @@ mod tests {
             fs::write(target.join(name), "").unwrap();
         }
         assert_eq!(dir(Some(&target), en), (target.clone(), None));
-        check_folder(&target, None, en, "", true).unwrap();
+        assert_eq!(source(Some(&target)), FolderSource::Given);
+        check(&target).unwrap();
         // ... and apart from lancet itself, so it can install next to itself.
         let exe = target.join("lancet.exe");
         fs::write(&exe, "").unwrap();
@@ -177,9 +191,11 @@ mod tests {
         assert!(!is_empty_dir(&target, None).unwrap());
         fs::remove_file(&exe).unwrap();
         fs::write(target.join("other.txt"), "").unwrap();
-        let err = check_folder(&target, None, en, "", true).unwrap_err();
-        assert!(err.to_string().contains("holds other files"), "{err:#}");
-        assert!(!err.is::<UsageError>());
+        let err = check(&target).unwrap_err();
+        assert!(
+            matches!(&err, Error::FolderInUse { dir, .. } if *dir == target),
+            "{err:?}"
+        );
         // A relative --path is resolved against the current directory.
         assert_eq!(dir(Some(Path::new("new")), en), (cwd.join("new"), None));
 
@@ -190,6 +206,7 @@ mod tests {
         fs::write(sub.join("other.txt"), "").unwrap();
         metadata::write_manifest(&sub, "Arknights_EN", &game, &[]).unwrap();
         assert_eq!(dir(None, en), (sub.clone(), Some(State::Incomplete)));
+        assert_eq!(source(None), FolderSource::Found);
         // ... but not for another server.
         assert_eq!(dir(None, Server::JP), (cwd.join("Arknights_JP"), None));
 
@@ -201,6 +218,7 @@ mod tests {
         assert_eq!(dir(None, en), (cwd.clone(), Some(State::Complete)));
         // --path checks only that folder.
         assert_eq!(dir(Some(&sub), en), (sub.clone(), Some(State::Complete)));
+        assert_eq!(source(Some(&sub)), FolderSource::Given);
         fs::remove_dir_all(&cwd).unwrap();
     }
 
@@ -209,29 +227,36 @@ mod tests {
         let dir = test_target("agree").parent().unwrap().to_path_buf();
         let game = test_game();
         metadata::write_manifest(&dir, "Arknights_JP", &game, &[]).unwrap();
-        let check = |state, usage| check_folder(&dir, state, Server::EN, "from --server", usage);
+        let check = |state| {
+            let folder = Folder {
+                dir: dir.clone(),
+                source: FolderSource::Found,
+                state,
+            };
+            check_folder(&folder, Server::EN, &ServerSource::Given)
+        };
+        // The tag found, if that's the problem.
+        let wrong_tag = |state| match check(state) {
+            Err(Error::WrongServer {
+                tag,
+                server: Server::EN,
+                server_source: ServerSource::Given,
+                folder_source: FolderSource::Found,
+                ..
+            }) => Some(tag),
+            _ => None,
+        };
 
-        let err = check(None, true).unwrap_err();
-        let expected = format!(
-            "{} holds a JP install, but the server is EN (from --server)",
-            dir.display()
-        );
-        assert_eq!(err.to_string(), expected);
-        assert!(err.is::<UsageError>());
-        // Without --server or --path, the same error, but not a usage error.
-        assert!(!check(None, false).unwrap_err().is::<UsageError>());
+        assert_eq!(wrong_tag(None).as_deref(), Some("Arknights_JP"));
         // Metadata of another server counts even next to an install of this one.
         metadata::write_config(&dir, "Arknights_EN", &game).unwrap();
-        assert!(check(Some(State::Complete), true).is_err());
+        let complete = Some(State::Complete);
+        assert_eq!(wrong_tag(complete).as_deref(), Some("Arknights_JP"));
         metadata::write_manifest(&dir, "Arknights_EN", &game, &[]).unwrap();
-        check(Some(State::Complete), true).unwrap();
-        // An unknown tag is named as it is.
+        check(complete).unwrap();
+        // So does a tag lancet doesn't know.
         metadata::write_manifest(&dir, "Arknights_CN", &game, &[]).unwrap();
-        let err = check(Some(State::Complete), true).unwrap_err();
-        assert!(
-            err.to_string().contains("holds an Arknights_CN install"),
-            "{err:#}"
-        );
+        assert_eq!(wrong_tag(complete).as_deref(), Some("Arknights_CN"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

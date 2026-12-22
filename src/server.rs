@@ -24,6 +24,11 @@ impl Server {
         }
     }
 
+    /// The server with this game tag.
+    pub fn from_tag(tag: &str) -> Option<Server> {
+        Server::ALL.into_iter().find(|s| s.tag() == tag)
+    }
+
     /// The server for a code such as `en` or `JP`.
     pub fn from_code(code: &str) -> Option<Server> {
         Server::ALL
@@ -64,17 +69,32 @@ impl Server {
     }
 }
 
-/// Picks the server: `--server`, else the server of an install found in any
+/// Why a server was chosen.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ServerSource {
+    /// It was given as an option.
+    Given,
+    /// Its install was found, and no other server's.
+    Install,
+    /// Installs of these servers were found, its own among them.
+    SeveralInstalls(Vec<Server>),
+    /// It's the one for this locale of the user's.
+    Locale(String),
+    /// Nothing says which one.
+    Default,
+}
+
+/// Picks the server: the one `given` as an option, else the server of an install found in any
 /// state, else the one for the user's `locale`. If several servers have an install,
 /// prefer the one for the locale, else EN, then JP. Returns the server and why it was chosen.
 pub fn choose_server(
-    flag: Option<Server>,
+    given: Option<Server>,
     path: Option<&Path>,
     cwd: &Path,
     locale: Option<&str>,
-) -> (Server, String) {
-    if let Some(server) = flag {
-        return (server, "from --server".into());
+) -> (Server, ServerSource) {
+    if let Some(server) = given {
+        return (server, ServerSource::Given);
     }
     let found: Vec<Server> = Server::ALL
         .into_iter()
@@ -82,21 +102,19 @@ pub fn choose_server(
         .collect();
     let for_locale = locale.map(server_for_locale);
     match (&found[..], locale) {
-        ([], Some(locale)) => (server_for_locale(locale), format!("from locale {locale}")),
-        ([], None) => (Server::EN, "default".into()),
-        ([server], _) => (*server, "install found".into()),
+        ([], Some(locale)) => (
+            server_for_locale(locale),
+            ServerSource::Locale(locale.into()),
+        ),
+        ([], None) => (Server::EN, ServerSource::Default),
+        ([server], _) => (*server, ServerSource::Install),
         ([first, ..], _) => {
             let server = found
                 .iter()
                 .copied()
                 .find(|s| Some(*s) == for_locale)
                 .unwrap_or(*first);
-            let names: Vec<&str> = found.iter().map(|s| s.name()).collect();
-            let why = format!(
-                "installs found for {}; choose another with --server",
-                names.join(", ")
-            );
-            (server, why)
+            (server, ServerSource::SeveralInstalls(found))
         }
     }
 }
@@ -129,11 +147,14 @@ mod tests {
     #[test]
     fn server_from_installs() {
         let cwd = test_target("choose").parent().unwrap().to_path_buf();
-        let choose = |flag| choose_server(flag, None, &cwd, None);
+        let choose = |given| choose_server(given, None, &cwd, None);
         let choose_in = |locale| choose_server(None, None, &cwd, Some(locale));
-        assert_eq!(choose(None), (Server::EN, "default".into()));
-        assert_eq!(choose(Some(Server::KR)).0, Server::KR);
-        assert_eq!(choose_in("ja-JP"), (Server::JP, "from locale ja-JP".into()));
+        assert_eq!(choose(None), (Server::EN, ServerSource::Default));
+        assert_eq!(choose(Some(Server::KR)), (Server::KR, ServerSource::Given));
+        assert_eq!(
+            choose_in("ja-JP"),
+            (Server::JP, ServerSource::Locale("ja-JP".into()))
+        );
         assert_eq!(choose_in("ko").0, Server::KR);
         assert_eq!(choose_in("en-GB").0, Server::EN);
         assert_eq!(choose_in("jv-ID").0, Server::EN);
@@ -149,14 +170,13 @@ mod tests {
         let kr = cwd.join("Arknights_KR");
         fs::create_dir(&kr).unwrap();
         metadata::write_manifest(&kr, "Arknights_KR", &game, &[]).unwrap();
-        assert_eq!(choose(None), (Server::KR, "install found".into()));
+        assert_eq!(choose(None), (Server::KR, ServerSource::Install));
         assert_eq!(choose_in("ja").0, Server::KR, "an install beats the locale");
 
         // The current directory itself holds a JP install: both found, JP preferred.
         metadata::write_config(&cwd, "Arknights_JP", &game).unwrap();
-        let (server, why) = choose(None);
-        assert_eq!(server, Server::JP);
-        assert!(why.contains("JP, KR"), "{why}");
+        let both = ServerSource::SeveralInstalls(vec![Server::JP, Server::KR]);
+        assert_eq!(choose(None), (Server::JP, both));
         assert_eq!(choose(Some(Server::KR)).0, Server::KR);
         // ... unless the locale picks the other one.
         assert_eq!(choose_in("ko-KR").0, Server::KR);
@@ -185,6 +205,8 @@ mod tests {
         assert_eq!(Server::from_code("jp"), Some(Server::JP));
         assert_eq!(Server::from_code("Kr"), Some(Server::KR));
         assert_eq!(Server::from_code("cn"), None);
+        assert_eq!(Server::from_tag("Arknights_KR"), Some(Server::KR));
+        assert_eq!(Server::from_tag("Arknights_CN"), None);
         assert_eq!(Server::KR.name(), "KR");
         assert_eq!(Server::KR.tag(), "Arknights_KR");
         assert_eq!(Server::JP.api(), "https://api-launcher-jp.yo-star.com");

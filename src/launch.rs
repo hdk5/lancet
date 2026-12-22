@@ -1,46 +1,51 @@
 //! Starting the game.
 
 use std::ffi::OsString;
-use std::io::{self, IsTerminal};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
-
-use crate::error::UsageError;
+use crate::error::{Error, FileAction, Result, file_error};
 use crate::metadata;
 use crate::platform;
-use crate::report::Report;
+use crate::report::{Event, Report};
+use crate::server::Server;
 
 /// How long to watch the game after starting it for an immediate failure.
 const LAUNCH_WAIT: Duration = Duration::from_secs(3);
 
-pub fn launch_installed(
-    dir: &Path,
-    tag: &str,
-    commandline: Option<&str>,
-    report: &dyn Report,
-) -> Result<()> {
-    let installed = metadata::installed(dir, tag)
-        .with_context(|| format!("{} has no complete {tag} install", dir.display()))?;
-    // Run from a shell, whose terminal stays open: like any program started there, the game
-    // shares it. Otherwise lancet's window closes when it exits, as after a double-click.
-    let foreground = io::stdin().is_terminal() && !platform::console_is_own();
-    let how = Launch {
-        commandline,
-        foreground,
-    };
-    launch(dir, &installed.exe, &installed.params, how, report)
+/// Why a command line can't be used.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CommandlineError {
+    /// A quote in it isn't closed.
+    UnclosedQuote,
+    /// The game's path, this one, has to go into it but isn't valid Unicode.
+    NotUnicode(PathBuf),
 }
 
 /// How to start the game.
 #[derive(Clone, Copy)]
-struct Launch<'a> {
-    /// `--commandline`.
-    commandline: Option<&'a str>,
+pub struct Launch<'a> {
+    /// A command line for it, like Steam's launch options.
+    pub commandline: Option<&'a str>,
     /// Share lancet's terminal and wait for the game to exit, instead of detaching it.
-    foreground: bool,
+    pub foreground: bool,
+}
+
+/// Starts the game of the complete install of `server` in `dir`.
+pub fn launch_installed(
+    dir: &Path,
+    server: Server,
+    how: Launch,
+    report: &dyn Report,
+) -> Result<()> {
+    let installed = metadata::installed(dir, server.tag()).ok_or_else(|| Error::NotComplete {
+        server,
+        dir: dir.to_path_buf(),
+    })?;
+    launch(dir, &installed.exe, &installed.params, how, report)
 }
 
 /// Starts the game: `<dir>\<exe>.exe` with `params`, in `dir`. In the foreground it shares
@@ -53,68 +58,56 @@ fn launch(
     how: Launch,
     report: &dyn Report,
 ) -> Result<()> {
-    let Launch {
-        commandline,
-        foreground,
-    } = how;
     let name = if exe.to_lowercase().ends_with(".exe") {
         exe.to_string()
     } else {
         format!("{exe}.exe")
     };
-    let path = std::path::absolute(dir.join(&name))?;
-    let argv = launch_argv(&path, params, commandline.unwrap_or_default())?;
-    let shown: Vec<String> = argv
-        .iter()
-        .map(|w| show_word(&w.to_string_lossy()))
-        .collect();
-    report.info(&format!("Starting {}", shown.join(" ")));
-    let program = argv.first().context("--commandline is empty")?;
-    let cant_start = || {
-        let hint = if cfg!(windows) || commandline.is_some() {
-            ""
-        } else {
-            "; to start it through Wine or Proton, use --commandline"
-        };
-        format!("can't start {}{hint}", program.to_string_lossy())
+    let path = dir.join(&name);
+    let path = std::path::absolute(&path).map_err(file_error(FileAction::Resolve, &path))?;
+    let argv = launch_argv(&path, params, how.commandline.unwrap_or_default())?;
+    report.event(Event::Starting(&argv));
+    let (program, args) = argv.split_first().expect("at least the game's path");
+    let cant_start = |error| Error::Start {
+        program: program.clone(),
+        commandline: how.commandline.is_some(),
+        error,
     };
     let mut command = std::process::Command::new(program);
-    if !foreground {
+    if !how.foreground {
         platform::detach(&mut command);
     }
-    let spawned = command.args(&argv[1..]).current_dir(dir).spawn();
-    let mut started = match spawned {
+    let mut started = match command.args(args).current_dir(dir).spawn() {
         Ok(child) => Started::Child(child),
         #[cfg(windows)]
         Err(e) if platform::requires_elevation(&e) => {
-            report.info("It needs administrator rights: Windows will ask for them.");
-            match platform::start_elevated(program, &argv[1..], dir).with_context(cant_start)? {
+            report.event(Event::NeedsElevation);
+            match platform::start_elevated(program, args, dir).map_err(cant_start)? {
                 Some(process) => Started::Elevated(process),
                 // Rare: started, but there's nothing to wait for or check its exit by.
                 None => {
-                    report.info(&format!(
-                        "Started {name}, but Windows gave no way to watch it"
-                    ));
+                    report.event(Event::StartedUnwatched { name: &name });
                     return Ok(());
                 }
             }
         }
-        Err(e) => return Err(e).with_context(cant_start),
+        Err(e) => return Err(cant_start(e)),
     };
-    if foreground {
-        let exit = loop {
-            match started.exit()? {
-                Some(exit) => break exit,
-                None => thread::sleep(Duration::from_millis(100)),
-            }
-        };
-        return exit.map_err(|status| anyhow!("{name} exited with {status}"));
-    }
     let since = Instant::now();
-    while since.elapsed() < LAUNCH_WAIT {
-        match started.exit()? {
-            Some(Err(status)) => bail!("{name} exited right away with {status}"),
-            Some(Ok(())) => break,
+    while how.foreground || since.elapsed() < LAUNCH_WAIT {
+        let exit = started.exit().map_err(|error| Error::Watch {
+            name: name.clone(),
+            error,
+        })?;
+        match exit {
+            Some(status) if status.success() => break,
+            Some(status) => {
+                return Err(Error::GameExited {
+                    name,
+                    status,
+                    at_once: !how.foreground,
+                });
+            }
             None => thread::sleep(Duration::from_millis(100)),
         }
     }
@@ -130,23 +123,17 @@ enum Started {
 }
 
 impl Started {
-    /// How it exited, if it has: fine, or with an error, described.
-    fn exit(&mut self) -> io::Result<Option<Result<(), String>>> {
-        Ok(match self {
-            Started::Child(child) => child
-                .try_wait()?
-                .map(|status| status.success().then_some(()).ok_or(status.to_string())),
+    /// How it exited, if it has.
+    fn exit(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            Started::Child(child) => child.try_wait(),
             #[cfg(windows)]
-            Started::Elevated(process) => process.try_wait()?.map(|code| {
-                (code == 0)
-                    .then_some(())
-                    .ok_or(format!("exit code: {code}"))
-            }),
-        })
+            Started::Elevated(process) => process.try_wait(),
+        }
     }
 }
 
-/// What `--commandline` replaces with the game's command.
+/// What a command line has replaced with the game's command.
 const COMMAND: &str = "%command%";
 
 /// The program to start and its arguments: the game's executable and params,
@@ -155,19 +142,20 @@ const COMMAND: &str = "%command%";
 /// only then is the line split into words. So `sh -c 'gamemoderun %command%'` gives `sh` the
 /// game's quoted command inside its one argument. Without `%command%`, the command line's words
 /// are added after the game's.
-fn launch_argv(exe: &Path, params: &[String], commandline: &str) -> Result<Vec<OsString>> {
+fn launch_argv(
+    exe: &Path,
+    params: &[String],
+    commandline: &str,
+) -> Result<Vec<OsString>, CommandlineError> {
     if !commandline.contains(COMMAND) {
         return Ok(std::iter::once(exe.as_os_str().to_owned())
             .chain(params.iter().map(OsString::from))
             .chain(split_words(commandline)?.into_iter().map(OsString::from))
             .collect());
     }
-    let exe = exe.to_str().with_context(|| {
-        format!(
-            "the game's path, {}, isn't valid Unicode, so it can't go into --commandline",
-            exe.display()
-        )
-    })?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| CommandlineError::NotUnicode(exe.to_path_buf()))?;
     let game: Vec<String> = std::iter::once(exe)
         .chain(params.iter().map(String::as_str))
         .map(quote_word)
@@ -179,24 +167,22 @@ fn launch_argv(exe: &Path, params: &[String], commandline: &str) -> Result<Vec<O
         .collect())
 }
 
-/// Checks that `--commandline` can be split into words, so a mistake in it shows before an install
+/// Checks that a command line can be split into words, so a mistake in it shows before an install
 /// or update rather than after. It's checked with the install folder `dir` in it, since a quote in
 /// the folder's name can matter too; the executable's name may not be known yet.
-pub fn check_commandline(dir: &Path, commandline: &str) -> Result<()> {
-    launch_argv(&dir.join("game.exe"), &[], commandline)
-        .map(drop)
-        .map_err(|e| UsageError(format!("{e:#}")).into())
+pub fn check_commandline(dir: &Path, commandline: &str) -> Result<(), CommandlineError> {
+    launch_argv(&dir.join("game.exe"), &[], commandline).map(drop)
 }
 
 /// `word` in double quotes, so [`split_words`] gives it back whole. A double quote in it is
 /// written as `'"'`, since quoted parts of one word join up.
-fn quote_word(word: &str) -> String {
+pub fn quote_word(word: &str) -> String {
     format!("\"{}\"", word.replace('"', "\"'\"'\""))
 }
 
 /// Splits a command line into words at spaces. Double or single quotes keep spaces in a word
 /// and are removed. Backslashes are plain characters, so Windows paths need no escaping.
-fn split_words(s: &str) -> Result<Vec<String>> {
+pub fn split_words(s: &str) -> Result<Vec<String>, CommandlineError> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
@@ -222,22 +208,12 @@ fn split_words(s: &str) -> Result<Vec<String>> {
         }
     }
     if quote.is_some() {
-        bail!("--commandline has an unclosed quote");
+        return Err(CommandlineError::UnclosedQuote);
     }
     if in_word {
         words.push(word);
     }
     Ok(words)
-}
-
-/// A word as it could be typed back into a command line: quoted only when it needs to be.
-fn show_word(word: &str) -> String {
-    let special = |c: char| c.is_whitespace() || c == '"' || c == '\'';
-    if word.is_empty() || word.contains(special) {
-        quote_word(word)
-    } else {
-        word.to_string()
-    }
 }
 
 /// Whether a running program other than this one has its executable inside `dir`,
@@ -326,8 +302,21 @@ mod tests {
             &Recorder::default(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("exit code: 3"), "{err:#}");
-        assert!(launch(&dir, "Missing", &[], detached(None), &Recorder::default()).is_err());
+        assert!(
+            matches!(&err, Error::GameExited { status, at_once: true, .. } if status.code() == Some(3)),
+            "{err:?}"
+        );
+        let err = launch(&dir, "Missing", &[], detached(None), &Recorder::default()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Start {
+                    commandline: false,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
 
         // Through a command line: words after the params, or around %command%.
         launch(
@@ -399,10 +388,10 @@ mod tests {
         let err = run(late).unwrap_err();
         assert!(since.elapsed() > LAUNCH_WAIT);
         assert!(
-            err.to_string().starts_with("Game.exe exited with"),
-            "{err:#}"
+            matches!(&err, Error::GameExited { name, status, at_once: false }
+                if name == "Game.exe" && status.code() == Some(4)),
+            "{err:?}"
         );
-        assert!(err.to_string().ends_with('4'), "{err:#}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -470,7 +459,10 @@ mod tests {
             split_words(r#"  "C:\Program Files\x.exe"  -a 'b c' d""e "" "#).unwrap(),
             [r"C:\Program Files\x.exe", "-a", "b c", "de", ""]
         );
-        assert!(split_words("proton \"run").is_err());
+        assert_eq!(
+            split_words("proton \"run"),
+            Err(CommandlineError::UnclosedQuote)
+        );
 
         let exe = Path::new("/games/Arknights.exe");
         let params = ["-p".to_string()];
@@ -516,7 +508,7 @@ mod tests {
         let odd = odd.as_os_str().to_owned();
         assert_eq!(argv, ["run".into(), odd, "".into(), "a 'b' \"c\"".into()]);
 
-        // The early check finds the same mistakes, as usage errors. A quote in the folder's name
+        // The early check finds the same mistakes. A quote in the folder's name
         // counts where it ends a quoted argument.
         let check = |dir: &str, cmd| check_commandline(Path::new(dir), cmd);
         check("/games", "sh -c 'gamemoderun %command%'").unwrap();
@@ -526,15 +518,7 @@ mod tests {
             ("/games", "-a 'b"),
             ("/it's", "sh -c 'gamemoderun %command%'"),
         ] {
-            let err = check(dir, bad).unwrap_err();
-            assert!(err.is::<UsageError>(), "{err:#}");
-            assert_eq!(err.to_string(), "--commandline has an unclosed quote");
+            assert_eq!(check(dir, bad), Err(CommandlineError::UnclosedQuote));
         }
-
-        // The line lancet shows splits back into the same words.
-        let words = ["sh", "-c", r#"printf "%s" "/a b/x.exe""#, "", "it's"];
-        let shown: Vec<String> = words.iter().map(|w| show_word(w)).collect();
-        assert_eq!(shown[0], "sh");
-        assert_eq!(split_words(&shown.join(" ")).unwrap(), words);
     }
 }

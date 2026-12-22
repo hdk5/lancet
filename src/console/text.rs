@@ -1,0 +1,722 @@
+//! All of lancet's wording, apart from the command line's help in `args`.
+//!
+//! A count goes after a label ("Deleted files: 1"), so it reads right for any number.
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use crate::api::{Address, FeedError, ReplyProblem, RequestError};
+use crate::download::DownloadError;
+use crate::error::{Error, FileAction, FileError, FileList};
+use crate::launch::{CommandlineError, quote_word};
+use crate::location::Folder;
+use crate::metadata::{MANIFEST_FILE, State};
+use crate::plan::{Damage, EntryProblem, FileListError, PathProblem};
+use crate::report::{DownloadSize, Event};
+use crate::server::{Server, ServerSource};
+
+/// How many of the files that couldn't be downloaded an error names.
+const FAILED_SHOWN: usize = 10;
+
+/// Where and when a line is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Normal output.
+    Info,
+    /// Something went wrong, but the work goes on: shown on stderr.
+    Warning,
+    /// Shown only with `-v`.
+    Detail,
+    /// Shown only with `-v`, on stderr.
+    DetailWarning,
+}
+
+/// The line or lines for an event. Empty if there's nothing to say.
+pub fn event(event: &Event) -> (Kind, String) {
+    use Kind::*;
+    match event {
+        Event::Chosen {
+            server,
+            source,
+            folder,
+            new_folder,
+        } => {
+            let note = if *new_folder { " (new folder)" } else { "" };
+            let text = format!(
+                "Server:   {} ({})\nLocation: {}{note}",
+                server.name(),
+                server_source(source),
+                folder.dir.display()
+            );
+            (Info, text)
+        }
+        Event::SeveralInstalls { server, dirs } => {
+            let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+            let text = format!(
+                "Several complete {} installs found: {}; using the first",
+                server.tag(),
+                dirs.join(", ")
+            );
+            (Warning, text)
+        }
+
+        Event::StatusInstall {
+            server,
+            source,
+            folder,
+            installed,
+        } => (Info, status_install(*server, source, folder, *installed)),
+        Event::StatusLatest {
+            version,
+            up_to_date,
+        } => {
+            let note = if *up_to_date { " (up to date)" } else { "" };
+            (Info, format!("Latest:    {version}{note}"))
+        }
+        Event::StatusNoLatest(e) => (Info, format!("Latest:    couldn't check: {}", error(e))),
+        Event::StatusDownload(size) => (Info, format!("Download:  {}", download_size(size))),
+
+        Event::LauncherVersion { version, url } => (
+            Detail,
+            format!("Official launcher version {version}, from {url}"),
+        ),
+        Event::NoLauncherVersion {
+            url,
+            fallback,
+            error,
+        } => {
+            let error = match error {
+                FeedError::Request(e) => with_sources(e),
+                FeedError::NoVersion => "no version in it".into(),
+            };
+            let text =
+                format!("Couldn't read {url}, so sending launcher version {fallback}: {error}");
+            (Detail, text)
+        }
+        Event::RequestRetry {
+            error,
+            attempt,
+            attempts,
+        } => {
+            let error = request_error(error);
+            let text =
+                format!("Request failed: {error}; retrying (attempt {attempt} of {attempts})");
+            (Warning, text)
+        }
+        Event::GettingFileList { version } => {
+            (Detail, format!("Getting the file list of {version}"))
+        }
+        Event::NoOldFileList { version, error: e } => {
+            let text = format!(
+                "Couldn't get the file list of {version}, so no old files will be deleted: {}",
+                error(e)
+            );
+            (Warning, text)
+        }
+
+        Event::NoUpdateCheck(e) => (Warning, format!("Couldn't check for updates: {}", error(e))),
+        Event::UpToDate { server, version } => {
+            (Info, format!("{} {version} is up to date", server.tag()))
+        }
+        Event::Repairing(damage) => (
+            Info,
+            format!("Repairing the install ({})", damage_text(*damage)),
+        ),
+        Event::Updating { server, from, to } => {
+            (Info, format!("Updating {} {from} to {to}", server.tag()))
+        }
+        Event::Resuming { server } => (
+            Info,
+            format!("Finishing or repairing the {} install", server.tag()),
+        ),
+        Event::Installing { server, version } => {
+            (Info, format!("Installing {} {version}", server.tag()))
+        }
+        Event::Verifying {
+            server,
+            from,
+            to,
+            files,
+        } => {
+            let tag = server.tag();
+            let text = match from {
+                Some(from) => {
+                    format!("Updating {tag} {from} to {to}, checking all files ({files})")
+                }
+                None => format!("Checking all files of {tag} {to} ({files})"),
+            };
+            (Info, text)
+        }
+        Event::Planned {
+            download,
+            free,
+            delete,
+        } => (Info, planned(download, *free, *delete)),
+        Event::Done => (Info, "Done".into()),
+        Event::Verified {
+            files,
+            downloaded,
+            updated,
+        } => {
+            let done = if *updated { "downloaded" } else { "repaired" };
+            (
+                Info,
+                format!("Files checked: {files}, {done}: {downloaded}"),
+            )
+        }
+
+        Event::AlreadyInPlace { path } => (Detail, format!("{path}: already in place")),
+        Event::Downloading { path, url } => (Detail, format!("{path}: downloading {url}")),
+        Event::PartialTooBig { path } => (
+            Detail,
+            format!("{path}: the .tmp is too big; starting over"),
+        ),
+        Event::CantResume { path } => (Detail, format!("{path}: can't resume; starting over")),
+        Event::DownloadFailed {
+            path,
+            attempt,
+            error,
+        } => (
+            DetailWarning,
+            format!("{path} (attempt {attempt}): {}", download_error(error)),
+        ),
+        Event::RetryingDownloads {
+            files,
+            round,
+            rounds,
+        } => (
+            Warning,
+            format!("Retrying failed downloads: {files} (round {round} of {rounds})"),
+        ),
+
+        Event::DeletedFile { path } => (Detail, format!("Deleted {path}")),
+        Event::Deleted { files, bytes: size } => {
+            (Info, format!("Deleted files: {files} ({})", bytes(*size)))
+        }
+
+        Event::Starting(command) => (Info, format!("Starting {}", command_line(command))),
+        #[cfg(windows)]
+        Event::NeedsElevation => (
+            Info,
+            "It needs administrator rights: Windows will ask for them.".into(),
+        ),
+        #[cfg(windows)]
+        Event::StartedUnwatched { name } => (
+            Info,
+            format!("Started {name}, but Windows gave no way to watch it"),
+        ),
+    }
+}
+
+/// How many files of a download are done, for the progress line.
+pub fn files_done(done: usize, total: usize) -> String {
+    format!("files {done}/{total}")
+}
+
+/// An error, after "Error: " or as the reason in another message.
+pub fn error(e: &Error) -> String {
+    match e {
+        Error::CurrentDir(e) => format!("can't read the current directory: {}", with_sources(e)),
+        Error::File(e) => file_error(e),
+        Error::Request(e) => request_error(e),
+        Error::NotHttps { address, url } => {
+            let what = match address {
+                Address::Cdn => "the CDN",
+                Address::BackupCdn => "the backup CDN",
+                Address::FileList => "the file list",
+            };
+            format!(
+                "the server gave {what} as {url}, which isn't HTTPS; lancet only downloads over HTTPS"
+            )
+        }
+        Error::NoFileList { version } => format!("the server has no file list for {version}"),
+        Error::FileList { list, error } => {
+            let error = file_list_error(error);
+            match list {
+                FileList::Latest => error,
+                FileList::Version(version) => {
+                    format!("the file list of {version} is invalid: {error}")
+                }
+                FileList::Local(dir) => {
+                    format!("{MANIFEST_FILE} in {} is invalid: {error}", dir.display())
+                }
+            }
+        }
+        Error::NotInstalled { server, dir } => format!(
+            "no {} install in {}; run `lancet install`, or give its folder with --path",
+            server.tag(),
+            dir.display()
+        ),
+        Error::NotComplete { server, dir } => {
+            format!("{} has no complete {} install", dir.display(), server.tag())
+        }
+        Error::WrongServer {
+            dir,
+            tag,
+            server,
+            server_source,
+            ..
+        } => wrong_server(dir, tag, *server, server_source),
+        Error::FolderInUse { server, dir } => format!(
+            "{} holds other files and no {} install; choose another folder with --path",
+            dir.display(),
+            server.tag()
+        ),
+        Error::Locked { dir } => {
+            format!("Another lancet is already working on {}.", dir.display())
+        }
+        Error::DiskSpace {
+            download,
+            margin,
+            free,
+        } => format!(
+            "not enough disk space: {} to download and {} to spare, {} free",
+            bytes(*download),
+            bytes(*margin),
+            bytes(*free)
+        ),
+        Error::GameRunning => "The game is running; close it to update.".into(),
+        Error::DamagedOffline(damage) => format!(
+            "{}; run `lancet launch` without --offline to repair the install",
+            damage_text(*damage)
+        ),
+        Error::DamagedNoServer(damage) => format!(
+            "{}; can't repair the install without the server",
+            damage_text(*damage)
+        ),
+        Error::Downloads(failed) => {
+            let list: Vec<String> = failed
+                .iter()
+                .take(FAILED_SHOWN)
+                .map(|f| format!("  {}: {}", f.path, download_error(&f.error)))
+                .collect();
+            format!(
+                "failed downloads: {}; run lancet again to retry:\n{}",
+                failed.len(),
+                list.join("\n")
+            )
+        }
+        Error::Commandline(CommandlineError::UnclosedQuote) => {
+            "--commandline has an unclosed quote".into()
+        }
+        Error::Commandline(CommandlineError::NotUnicode(exe)) => format!(
+            "the game's path, {}, isn't valid Unicode, so it can't go into --commandline",
+            exe.display()
+        ),
+        Error::Start {
+            program,
+            commandline,
+            error,
+        } => {
+            let hint = if cfg!(windows) || *commandline {
+                ""
+            } else {
+                "; to start it through Wine or Proton, use --commandline"
+            };
+            format!(
+                "can't start {}{hint}: {}",
+                program.to_string_lossy(),
+                with_sources(error)
+            )
+        }
+        Error::Watch { name, error } => {
+            format!("can't tell whether {name} runs: {}", with_sources(error))
+        }
+        Error::GameExited {
+            name,
+            status,
+            at_once,
+        } => {
+            let at_once = if *at_once { " right away" } else { "" };
+            format!("{name} exited{at_once} with {status}")
+        }
+    }
+}
+
+/// Why the server was chosen, for the parentheses after its name.
+fn server_source(source: &ServerSource) -> String {
+    match source {
+        ServerSource::Given => "from --server".into(),
+        ServerSource::Install => "install found".into(),
+        ServerSource::SeveralInstalls(servers) => {
+            let names: Vec<&str> = servers.iter().map(|s| s.name()).collect();
+            format!(
+                "installs found for {}; choose another with --server",
+                names.join(", ")
+            )
+        }
+        ServerSource::Locale(locale) => format!("from locale {locale}"),
+        ServerSource::Default => "default".into(),
+    }
+}
+
+fn status_install(
+    server: Server,
+    source: &ServerSource,
+    folder: &Folder,
+    installed: Option<&str>,
+) -> String {
+    let note = match folder.state {
+        Some(State::Complete) => "",
+        Some(State::Incomplete) => " (incomplete)",
+        None => " (new install)",
+    };
+    format!(
+        "Server:    {} ({})\nLocation:  {}{note}\nInstalled: {}",
+        server.name(),
+        server_source(source),
+        folder.dir.display(),
+        installed.unwrap_or("-")
+    )
+}
+
+/// What will be downloaded and deleted, a line each. Nothing to download or delete has no line.
+fn planned(download: &DownloadSize, free: Option<u64>, delete: usize) -> String {
+    let mut lines = Vec::new();
+    if download.files > 0 {
+        let free = free.map_or(String::new(), |n| format!(", free space: {}", bytes(n)));
+        lines.push(format!("Download: {}{free}", download_size(download)));
+    }
+    if delete > 0 {
+        lines.push(format!("Files to delete: {delete}"));
+    }
+    lines.join("\n")
+}
+
+fn download_size(size: &DownloadSize) -> String {
+    format!(
+        "{} (files: {} of {})",
+        bytes(size.bytes),
+        size.files,
+        size.total
+    )
+}
+
+fn damage_text(damage: Damage) -> String {
+    match damage {
+        Damage::Incomplete => "the install is incomplete".into(),
+        Damage::Manifest => format!("{MANIFEST_FILE} is missing or damaged"),
+        Damage::Files(n) => format!("missing or wrong-size files: {n}"),
+    }
+}
+
+/// `tag` is the game tag in the folder's metadata; one lancet doesn't know is named as it is.
+fn wrong_server(dir: &Path, tag: &str, server: Server, source: &ServerSource) -> String {
+    let found = Server::from_tag(tag).map_or(tag, |s| s.name());
+    let article = match found.starts_with(['A', 'E', 'I', 'O', 'U']) {
+        true => "an",
+        false => "a",
+    };
+    format!(
+        "{} holds {article} {found} install, but the server is {} ({})",
+        dir.display(),
+        server.name(),
+        server_source(source)
+    )
+}
+
+fn file_error(e: &FileError) -> String {
+    let action = match e.action {
+        FileAction::Resolve => "resolve",
+        FileAction::Create => "create",
+        FileAction::Read => "read",
+        FileAction::Write => "write",
+        FileAction::Delete => "delete",
+        FileAction::Replace => "replace",
+    };
+    format!(
+        "can't {action} {}: {}",
+        e.path.display(),
+        with_sources(&e.error)
+    )
+}
+
+fn request_error(e: &RequestError) -> String {
+    let (url, status, problem) = match e {
+        RequestError::Http(e) => return with_sources(e),
+        RequestError::Reply {
+            url,
+            status,
+            problem,
+        } => (url, status, problem),
+    };
+    let text = match problem {
+        // An error page: the status below says enough.
+        ReplyProblem::Unreadable(_) if !status.is_success() => url.clone(),
+        ReplyProblem::Unreadable(e) => {
+            format!("unexpected response from {url}: {}", with_sources(e))
+        }
+        ReplyProblem::Refused { code, msg } => format!("{url}: server error {code}: {msg}"),
+        ReplyProblem::NoData => format!("{url}: response has no data"),
+        ReplyProblem::Unexpected(e) => {
+            format!("unexpected response from {url}: {}", with_sources(e))
+        }
+    };
+    match status.is_success() {
+        true => text,
+        false => format!("{text}: http status: {}", status.as_u16()),
+    }
+}
+
+fn download_error(e: &DownloadError) -> String {
+    match e {
+        DownloadError::Disk(e) => file_error(e),
+        DownloadError::Stopped => "stopped".into(),
+        DownloadError::Request(e) => with_sources(e),
+        DownloadError::Interrupted { url, error } => {
+            format!("download of {url} failed: {}", with_sources(error))
+        }
+        DownloadError::ContentRange { url, range } => {
+            format!("unexpected Content-Range {range:?} from {url}")
+        }
+        DownloadError::Size { url, expected, got } => {
+            format!("size mismatch for {url}: expected {expected}, got {got}")
+        }
+        DownloadError::Checksum { url, expected, got } => {
+            format!("checksum mismatch for {url}: expected {expected}, got {got}")
+        }
+    }
+}
+
+fn file_list_error(e: &FileListError) -> String {
+    let path = &e.path;
+    let problem = match &e.problem {
+        EntryProblem::Hash(e) => return format!("bad hash for {path:?}: {e}"),
+        EntryProblem::Size(e) => return format!("bad size for {path:?}: {e}"),
+        EntryProblem::Conflict { first } => {
+            return format!("{path:?} is listed twice with different contents ({first:?})");
+        }
+        EntryProblem::Path(problem) => problem,
+    };
+    let problem = match problem {
+        PathProblem::Empty => "is empty",
+        PathProblem::DotSegment => "has a . or .. segment",
+        PathProblem::ForbiddenCharacter => "has a character Windows doesn't allow in names",
+        PathProblem::LongSegment => "has a segment longer than 255 characters",
+        PathProblem::TrailingDotOrSpace => "has a segment that ends in a dot or a space",
+        PathProblem::DeviceName => "uses a reserved device name",
+    };
+    format!("bad path in the file list: {path:?} {problem}")
+}
+
+/// An error from the system or a library, in its own words, with those of the errors behind it.
+fn with_sources(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(e) = source {
+        text = format!("{text}: {e}");
+        source = e.source();
+    }
+    text
+}
+
+/// A command as it could be typed into `--commandline`: words quoted only when they need to be.
+fn command_line(command: &[OsString]) -> String {
+    let words: Vec<String> = command
+        .iter()
+        .map(|word| {
+            let word = word.to_string_lossy();
+            let special = |c: char| c.is_whitespace() || c == '"' || c == '\'';
+            if word.is_empty() || word.contains(special) {
+                quote_word(&word)
+            } else {
+                word.into_owned()
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// A size in binary units, such as `3.61 GiB`.
+fn bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut value = n as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2} {}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::io;
+
+    use ureq::http::StatusCode;
+
+    use crate::download::FailedDownload;
+    use crate::launch::split_words;
+    use crate::location::FolderSource;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(2048), "2.00 KiB");
+        assert_eq!(bytes(3_879_295_689), "3.61 GiB");
+    }
+
+    #[test]
+    fn commands_can_be_typed_back() {
+        let words = ["sh", "-c", r#"printf "%s" "/a b/x.exe""#, "", "it's"];
+        let shown = command_line(&words.map(OsString::from));
+        assert!(shown.starts_with("sh -c "), "quoted only when needed");
+        assert_eq!(split_words(&shown).unwrap(), words);
+    }
+
+    #[test]
+    fn chosen_server_and_folder() {
+        let folder = Folder {
+            dir: "games".into(),
+            source: FolderSource::Default,
+            state: None,
+        };
+        let chosen = |source: ServerSource, new_folder| {
+            event(&Event::Chosen {
+                server: Server::JP,
+                source: &source,
+                folder: &folder,
+                new_folder,
+            })
+        };
+        assert_eq!(
+            chosen(ServerSource::Locale("ja-JP".into()), true),
+            (
+                Kind::Info,
+                "Server:   JP (from locale ja-JP)\nLocation: games (new folder)".into()
+            )
+        );
+        let several = ServerSource::SeveralInstalls(vec![Server::JP, Server::KR]);
+        assert_eq!(
+            chosen(several, false).1,
+            "Server:   JP (installs found for JP, KR; choose another with --server)\n\
+             Location: games"
+        );
+    }
+
+    #[test]
+    fn planned_lines() {
+        let size = |files| DownloadSize {
+            files,
+            total: 3172,
+            bytes: 2048,
+        };
+        assert_eq!(
+            planned(&size(1), Some(1024), 2),
+            "Download: 2.00 KiB (files: 1 of 3172), free space: 1.00 KiB\nFiles to delete: 2"
+        );
+        assert_eq!(
+            planned(&size(1), None, 0),
+            "Download: 2.00 KiB (files: 1 of 3172)"
+        );
+        assert_eq!(planned(&size(0), Some(1024), 0), "");
+    }
+
+    #[test]
+    fn wrong_servers() {
+        let text = |tag: &str| {
+            error(&Error::WrongServer {
+                dir: "x".into(),
+                tag: tag.into(),
+                server: Server::KR,
+                server_source: ServerSource::Given,
+                folder_source: FolderSource::Given,
+            })
+        };
+        assert_eq!(
+            text("Arknights_JP"),
+            "x holds a JP install, but the server is KR (from --server)"
+        );
+        assert!(text("Arknights_EN").starts_with("x holds an EN install"));
+        // An unknown tag is named as it is.
+        assert!(text("Arknights_CN").starts_with("x holds an Arknights_CN install"));
+    }
+
+    #[test]
+    fn api_replies() {
+        let text = |status: u16, problem| {
+            request_error(&RequestError::Reply {
+                url: "https://a/x".into(),
+                status: StatusCode::from_u16(status).unwrap(),
+                problem,
+            })
+        };
+        let refused = || ReplyProblem::Refused {
+            code: 500,
+            msg: "try later".into(),
+        };
+        assert_eq!(
+            text(200, refused()),
+            "https://a/x: server error 500: try later"
+        );
+        assert_eq!(
+            text(503, refused()),
+            "https://a/x: server error 500: try later: http status: 503"
+        );
+        assert_eq!(
+            text(200, ReplyProblem::NoData),
+            "https://a/x: response has no data"
+        );
+        // An error page isn't worth more than its status.
+        let unreadable = || ReplyProblem::Unreadable(ureq::Error::HostNotFound);
+        assert_eq!(text(502, unreadable()), "https://a/x: http status: 502");
+        assert!(text(200, unreadable()).starts_with("unexpected response from https://a/x: "));
+    }
+
+    #[test]
+    fn failures_on_disk_and_in_file_lists() {
+        let file = FileError {
+            action: FileAction::Write,
+            path: "x.tmp".into(),
+            error: io::Error::other("disk full"),
+        };
+        assert_eq!(error(&file.into()), "can't write x.tmp: disk full");
+
+        let list = |list, problem| {
+            let path = "/a/CON".into();
+            let error = FileListError { path, problem };
+            super::error(&Error::FileList { list, error })
+        };
+        let device = || EntryProblem::Path(PathProblem::DeviceName);
+        assert_eq!(
+            list(FileList::Latest, device()),
+            "bad path in the file list: \"/a/CON\" uses a reserved device name"
+        );
+        assert_eq!(
+            list(FileList::Local("x".into()), device()),
+            "manifest.json in x is invalid: \
+             bad path in the file list: \"/a/CON\" uses a reserved device name"
+        );
+        let hash = EntryProblem::Hash("z".parse::<u64>().unwrap_err());
+        assert_eq!(
+            list(FileList::Version("1".into()), hash),
+            "the file list of 1 is invalid: bad hash for \"/a/CON\": invalid digit found in string"
+        );
+    }
+
+    #[test]
+    fn failed_downloads() {
+        let failed = (0..FAILED_SHOWN + 2).map(|i| FailedDownload {
+            path: format!("f{i}"),
+            error: DownloadError::Size {
+                url: "https://c/f".into(),
+                expected: 2,
+                got: 1,
+            },
+        });
+        let text = error(&Error::Downloads(failed.collect()));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "failed downloads: 12; run lancet again to retry:");
+        assert_eq!(
+            lines[1],
+            "  f0: size mismatch for https://c/f: expected 2, got 1"
+        );
+        assert_eq!(lines.len(), 1 + FAILED_SHOWN);
+    }
+}

@@ -7,25 +7,24 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-
 use crate::download::tmp_path;
+use crate::error::{FileAction, FileError, file_error};
 use crate::plan::GameFile;
-use crate::report::{Report, bytes};
+use crate::report::{Event, Report};
 
 /// How long to keep retrying a rename or a delete that another program blocks.
 const RETRY_FOR: Duration = Duration::from_secs(10);
 
 /// Once every file is downloaded and checked, moves each `.tmp` over its file. Files without a
 /// `.tmp` were found already in place by the skip rule.
-pub fn replace_files(dir: &Path, files: &[&GameFile]) -> Result<()> {
+pub fn replace_files(dir: &Path, files: &[&GameFile]) -> Result<(), FileError> {
     for file in files {
         let target = dir.join(&file.path);
         let tmp = tmp_path(&target);
         if !tmp.exists() && target.exists() {
             continue;
         }
-        replace(&tmp, &target).with_context(|| format!("can't replace {}", target.display()))?;
+        replace(&tmp, &target).map_err(file_error(FileAction::Replace, &target))?;
     }
     Ok(())
 }
@@ -41,13 +40,13 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Deletes the files in `delete`, then any `<path>.tmp` still there whose `<path>` is in
 /// `known`, the old and new file lists, then the folders those deletions left empty.
-/// Reports how many files and bytes were deleted, and with `-v` each path.
+/// Reports each path deleted, then how many files and bytes.
 pub fn delete_files(
     dir: &Path,
     delete: &[String],
     known: &[String],
     report: &dyn Report,
-) -> Result<()> {
+) -> Result<(), FileError> {
     let mut deleted = Vec::new();
     for path in delete {
         if let Some(size) = remove_file(&dir.join(path))? {
@@ -65,32 +64,30 @@ pub fn delete_files(
     }
     if !deleted.is_empty() {
         for (path, _) in &deleted {
-            report.detail(&format!("Deleted {path}"));
+            report.event(Event::DeletedFile { path });
         }
-        let total = deleted.iter().map(|(_, size)| size).sum();
-        report.info(&format!(
-            "Deleted files: {} ({})",
-            deleted.len(),
-            bytes(total)
-        ));
+        report.event(Event::Deleted {
+            files: deleted.len(),
+            bytes: deleted.iter().map(|(_, size)| size).sum(),
+        });
     }
     Ok(())
 }
 
 /// Deletes the file at `path`, if there is one, and returns its size. A folder there is left
 /// alone.
-fn remove_file(path: &Path) -> Result<Option<u64>> {
+fn remove_file(path: &Path) -> Result<Option<u64>, FileError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => return Ok(None),
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("can't delete {}", path.display())),
+        Err(e) => return Err(file_error(FileAction::Delete, path)(e)),
     };
     clear_readonly(path, &meta);
     match with_retries(|| fs::remove_file(path)) {
         Ok(()) => Ok(Some(meta.len())),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("can't delete {}", path.display())),
+        Err(e) => Err(file_error(FileAction::Delete, path)(e)),
     }
 }
 

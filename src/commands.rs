@@ -4,21 +4,22 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
-
 use crate::api::{
     GameConfig, Release, api_get, fetch_file_list, fetch_manifest, read_launcher_version,
 };
 use crate::commit::{delete_files, replace_files};
 use crate::download::{download_all, tmp_path};
-use crate::launch::{check_commandline, game_running, launch_installed};
-use crate::location::{check_folder, install_dir};
+use crate::error::{Error, FileAction, FileList, Result, file_error};
+use crate::launch::{Launch, check_commandline, game_running, launch_installed};
+use crate::location::{Folder, check_folder, install_folder};
 use crate::lock;
 use crate::metadata::{self, State};
-use crate::plan::{GameFile, Plan, damaged, download_size, game_files, plan, size_ok, version_cmp};
+use crate::plan::{
+    Damage, GameFile, Plan, damaged, download_size, game_files, plan, size_ok, version_cmp,
+};
 use crate::platform;
-use crate::report::{Report, bytes};
-use crate::server::{Server, choose_server};
+use crate::report::{DownloadSize, Event, Report};
+use crate::server::{Server, ServerSource, choose_server};
 
 /// What to do.
 pub enum Command {
@@ -44,51 +45,52 @@ pub enum Command {
 pub struct Options {
     pub server: Option<Server>,
     pub path: Option<PathBuf>,
+    /// How to start the game, like Steam's launch options.
     pub commandline: Option<String>,
+    /// Start the game in lancet's terminal and wait for it to exit, instead of detaching it.
+    pub foreground: bool,
 }
 
 /// Runs a command: chooses the server and the folder, then does what the command says.
 pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<()> {
     let locale = platform::user_locale();
-    let cwd = std::env::current_dir().context("can't read the current directory")?;
+    let cwd = std::env::current_dir().map_err(Error::CurrentDir)?;
     // Resolved against the current directory; on Windows this also removes `.` and `..`.
     let path = match &options.path {
-        Some(path) => Some(
-            std::path::absolute(path)
-                .with_context(|| format!("can't resolve {}", path.display()))?,
-        ),
+        Some(path) => {
+            Some(std::path::absolute(path).map_err(file_error(FileAction::Resolve, path))?)
+        }
         None => None,
     };
     let path = path.as_deref();
-    let (server, why) = choose_server(options.server, path, &cwd, locale.as_deref());
-    let tag = server.tag();
+    let (server, source) = choose_server(options.server, path, &cwd, locale.as_deref());
     let client = crate::api::client();
-    let (dir, state) = install_dir(path, &cwd, server, report)?;
-    let usage = options.server.is_some() || path.is_some();
-    check_folder(&dir, state, server, &why, usage)?;
-    let commandline = options.commandline.as_deref();
-    if let Some(commandline) = commandline {
-        check_commandline(&dir, commandline)?;
+    let folder = install_folder(path, &cwd, server, report);
+    check_folder(&folder, server, &source)?;
+    let (dir, state) = (&folder.dir, folder.state);
+    let how = Launch {
+        commandline: options.commandline.as_deref(),
+        foreground: options.foreground,
+    };
+    if let Some(commandline) = how.commandline {
+        check_commandline(dir, commandline)?;
     }
     let found = state.is_some();
-    let not_found = || {
-        anyhow!(
-            "no {tag} install in {}; run `lancet install`, or give its folder with --path",
-            dir.display()
-        )
-    };
 
     if let Command::Status = command {
-        return status(&client, server, &why, &dir, state, report);
+        return status(&client, server, &source, &folder, report);
     }
-    report.info(&format!("Server:   {} ({why})", server.name()));
-    let new = if dir.exists() { "" } else { " (new folder)" };
-    report.info(&format!("Location: {}{new}", dir.display()));
+    report.event(Event::Chosen {
+        server,
+        source: &source,
+        folder: &folder,
+        new_folder: !dir.exists(),
+    });
     // Commands that may write lock the install first. A new install's
     // folder is locked once it's created.
     let writes = !matches!(command, Command::Launch { offline: true });
     if writes && found {
-        lock::hold(&dir)?;
+        lock::hold(dir)?;
     }
     // launch --offline never contacts the server, not even the launcher feed. The first request
     // comes only now, so a slow one doesn't leave the window empty.
@@ -97,27 +99,30 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     }
     match command {
         Command::Default => {
-            install_or_update(&client, server, &dir, state, true, report)?;
-            launch_installed(&dir, tag, commandline, report)
+            install_or_update(&client, server, dir, state, true, report)?;
+            launch_installed(dir, server, how, report)
         }
-        Command::Install => install_or_update(&client, server, &dir, state, false, report),
-        Command::Update if found => install_or_update(&client, server, &dir, state, false, report),
+        Command::Install => install_or_update(&client, server, dir, state, false, report),
+        Command::Update if found => install_or_update(&client, server, dir, state, false, report),
         Command::Launch { offline: true } if found => {
-            let problem = match state {
-                Some(State::Complete) => damaged(&dir),
-                _ => Some("the install is incomplete".into()),
+            let damage = match state {
+                Some(State::Complete) => damaged(dir),
+                _ => Some(Damage::Incomplete),
             };
-            if let Some(problem) = problem {
-                bail!("{problem}; run `lancet launch` without --offline to repair the install");
+            if let Some(damage) = damage {
+                return Err(Error::DamagedOffline(damage));
             }
-            launch_installed(&dir, tag, commandline, report)
+            launch_installed(dir, server, how, report)
         }
         Command::Launch { offline: false } if found => {
-            install_or_update(&client, server, &dir, state, true, report)?;
-            launch_installed(&dir, tag, commandline, report)
+            install_or_update(&client, server, dir, state, true, report)?;
+            launch_installed(dir, server, how, report)
         }
-        Command::Verify if found => verify(&client, server, &dir, report),
-        Command::Update | Command::Launch { .. } | Command::Verify => Err(not_found()),
+        Command::Verify if found => verify(&client, server, dir, report),
+        Command::Update | Command::Launch { .. } | Command::Verify => Err(Error::NotInstalled {
+            server,
+            dir: dir.clone(),
+        }),
         Command::Status => unreachable!("handled above"),
     }
 }
@@ -134,16 +139,15 @@ fn install_or_update(
     launching: bool,
     report: &dyn Report,
 ) -> Result<()> {
-    let tag = server.tag();
-    let installed = metadata::installed(dir, tag).map(|i| i.version);
+    let installed = metadata::installed(dir, server.tag()).map(|i| i.version);
     let game: GameConfig = match api_get(client, server, "/api/launcher/game/config", report) {
         Ok(game) => game,
         Err(e) if launching && installed.is_some() => {
-            report.warning(&format!("Couldn't check for updates: {e:#}"));
-            if let Some(problem) = damaged(dir) {
-                bail!("{problem}; can't repair the install without the server");
-            }
-            return Ok(());
+            report.event(Event::NoUpdateCheck(&e));
+            return match damaged(dir) {
+                Some(damage) => Err(Error::DamagedNoServer(damage)),
+                None => Ok(()),
+            };
         }
         Err(e) => return Err(e),
     };
@@ -151,25 +155,30 @@ fn install_or_update(
     let mut full = false;
     match (state, &installed) {
         (Some(State::Complete), Some(v)) if version_cmp(v, latest) != CmpOrdering::Less => {
-            report.info(&format!("{tag} {v} is up to date"));
+            report.event(Event::UpToDate { server, version: v });
             if !launching {
                 return Ok(());
             }
             match damaged(dir) {
                 None => return Ok(()),
-                Some(problem) => report.info(&format!("Repairing the install ({problem})")),
+                Some(damage) => report.event(Event::Repairing(damage)),
             }
         }
         // An interrupted update resumes here too: its config still has the old version.
-        (Some(State::Complete), Some(v)) => {
-            report.info(&format!("Updating {tag} {v} to {latest}"));
-        }
+        (Some(State::Complete), Some(v)) => report.event(Event::Updating {
+            server,
+            from: v,
+            to: latest,
+        }),
         // An interrupted new install, or a damaged install.
         (Some(_), _) => {
-            report.info(&format!("Finishing or repairing the {tag} install"));
+            report.event(Event::Resuming { server });
             full = true;
         }
-        (None, _) => report.info(&format!("Installing {tag} {latest}")),
+        (None, _) => report.event(Event::Installing {
+            server,
+            version: latest,
+        }),
     }
     update(client, server, &game, dir, full, report)
 }
@@ -186,7 +195,7 @@ fn update(
     report: &dyn Report,
 ) -> Result<()> {
     let release = fetch_manifest(client, server, game, report)?;
-    let files = game_files(&release.manifest.file)?;
+    let files = latest_files(&release)?;
     let old = old_list(client, server, game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
@@ -195,8 +204,16 @@ fn update(
     }
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
     apply(client, server, game, &release, &plan, dir, report)?;
-    report.info("Done");
+    report.event(Event::Done);
     Ok(())
+}
+
+/// The files of the latest version.
+fn latest_files(release: &Release) -> Result<Vec<GameFile>> {
+    game_files(&release.manifest.file).map_err(|error| Error::FileList {
+        list: FileList::Latest,
+        error,
+    })
 }
 
 /// The files of an update `plan` that will likely be downloaded, for the download size status
@@ -216,8 +233,8 @@ fn likely_downloads<'a>(plan: &Plan<'a>, old: &[GameFile], dir: &Path) -> Vec<&'
     }
 }
 
-/// Shows what will likely be downloaded and deleted, of `total` files, and stops if it doesn't
-/// fit on the drive. Nothing to download or delete shows nothing.
+/// Reports what will likely be downloaded, of `total` files, and how many files will be deleted,
+/// and stops if the download doesn't fit on the drive.
 fn check_download(
     likely: &[&GameFile],
     total: usize,
@@ -225,20 +242,23 @@ fn check_download(
     dir: &Path,
     report: &dyn Report,
 ) -> Result<()> {
-    let size = download_size(dir, likely);
+    let download = size_of(likely, total, dir);
     let free = free_space(dir);
-    if !likely.is_empty() {
-        let free_text = free.map_or(String::new(), |n| format!(", free space: {}", bytes(n)));
-        report.info(&format!(
-            "Download: {} (files: {} of {total}){free_text}",
-            bytes(size),
-            likely.len()
-        ));
+    report.event(Event::Planned {
+        download,
+        free,
+        delete,
+    });
+    check_space(download.bytes, free)
+}
+
+/// How much there is to download for `files`, of the game's `total` files.
+fn size_of(files: &[&GameFile], total: usize, dir: &Path) -> DownloadSize {
+    DownloadSize {
+        files: files.len(),
+        total,
+        bytes: download_size(dir, files),
     }
-    if delete > 0 {
-        report.info(&format!("Files to delete: {delete}"));
-    }
-    check_space(size, free)
 }
 
 /// The old file list, chosen as the official launcher does: if the local
@@ -254,25 +274,25 @@ fn old_list(
     report: &dyn Report,
 ) -> Result<Vec<GameFile>> {
     let Some((version, basis)) = metadata::manifest_header(dir) else {
-        return game_files(&metadata::old_files(dir)).with_context(|| {
-            format!(
-                "{} in {} is invalid",
-                metadata::MANIFEST_FILE,
-                dir.display()
-            )
+        return game_files(&metadata::old_files(dir)).map_err(|error| Error::FileList {
+            list: FileList::Local(dir.to_path_buf()),
+            error,
         });
     };
     if version == game.game_latest_version && basis == game.game_latest_file_path {
         return Ok(latest.to_vec());
     }
-    report.detail(&format!("Getting the file list of {version}"));
+    report.event(Event::GettingFileList { version: &version });
     match fetch_file_list(client, server, &version, &basis, report) {
-        Ok(manifest) => game_files(&manifest.file)
-            .with_context(|| format!("the file list of {version} is invalid")),
+        Ok(manifest) => game_files(&manifest.file).map_err(|error| Error::FileList {
+            list: FileList::Version(version),
+            error,
+        }),
         Err(e) => {
-            report.warning(&format!(
-                "Couldn't get the file list of {version}, so no old files will be deleted: {e:#}"
-            ));
+            report.event(Event::NoOldFileList {
+                version: &version,
+                error: &e,
+            });
             Ok(Vec::new())
         }
     }
@@ -290,12 +310,11 @@ fn free_space(dir: &Path) -> Option<u64> {
 fn check_space(size: u64, free: Option<u64>) -> Result<()> {
     let margin = (size / 20).max(256 << 20);
     match free {
-        Some(free) if size > 0 && free < size.saturating_add(margin) => bail!(
-            "not enough disk space: {} to download and {} to spare, {} free",
-            bytes(size),
-            bytes(margin),
-            bytes(free)
-        ),
+        Some(free) if size > 0 && free < size.saturating_add(margin) => Err(Error::DiskSpace {
+            download: size,
+            margin,
+            free,
+        }),
         _ => Ok(()),
     }
 }
@@ -304,38 +323,30 @@ fn check_space(size: u64, free: Option<u64>) -> Result<()> {
 /// rule hashes each one and only downloads those that are missing or damaged. An outdated
 /// install is updated on the way, as `update` would, and says so.
 fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report) -> Result<()> {
-    let tag = server.tag();
     let game: GameConfig = api_get(client, server, "/api/launcher/game/config", report)?;
     let latest = &game.game_latest_version;
-    let outdated = metadata::installed(dir, tag)
+    let outdated = metadata::installed(dir, server.tag())
         .map(|i| i.version)
         .filter(|v| version_cmp(v, latest) == CmpOrdering::Less);
     let release = fetch_manifest(client, server, &game, report)?;
-    let files = game_files(&release.manifest.file)?;
-    match &outdated {
-        Some(v) => report.info(&format!(
-            "Updating {tag} {v} to {latest}, checking all files ({})",
-            files.len()
-        )),
-        None => report.info(&format!(
-            "Checking all files of {tag} {latest} ({})",
-            files.len()
-        )),
-    }
+    let files = latest_files(&release)?;
+    report.event(Event::Verifying {
+        server,
+        from: outdated.as_deref(),
+        to: latest,
+        files: files.len(),
+    });
     let old = old_list(client, server, &game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
     plan.download = files.iter().collect();
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
     let downloaded = apply(client, server, &game, &release, &plan, dir, report)?;
-    let done = match outdated {
-        Some(_) => "downloaded",
-        None => "repaired",
-    };
-    report.info(&format!(
-        "Files checked: {}, {done}: {downloaded}",
-        files.len()
-    ));
+    report.event(Event::Verified {
+        files: files.len(),
+        downloaded,
+        updated: outdated.is_some(),
+    });
     Ok(())
 }
 
@@ -343,52 +354,44 @@ fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report)
 fn status(
     client: &ureq::Agent,
     server: Server,
-    why: &str,
-    dir: &Path,
-    state: Option<State>,
+    source: &ServerSource,
+    folder: &Folder,
     report: &dyn Report,
 ) -> Result<()> {
-    let tag = server.tag();
-    let installed = metadata::installed(dir, tag).map(|i| i.version);
-    let note = match state {
-        Some(State::Complete) => "",
-        Some(State::Incomplete) => " (incomplete)",
-        None => " (new install)",
-    };
-    report.info(&format!("Server:    {} ({why})", server.name()));
-    report.info(&format!("Location:  {}{note}", dir.display()));
-    report.info(&format!(
-        "Installed: {}",
-        installed.as_deref().unwrap_or("-")
-    ));
+    let dir = &folder.dir;
+    let installed = metadata::installed(dir, server.tag()).map(|i| i.version);
+    report.event(Event::StatusInstall {
+        server,
+        source,
+        folder,
+        installed: installed.as_deref(),
+    });
 
     read_launcher_version(client, server, report);
     let game = match api_get::<GameConfig>(client, server, "/api/launcher/game/config", report) {
         Ok(game) => game,
         Err(e) => {
-            report.info(&format!("Latest:    couldn't check: {e:#}"));
+            report.event(Event::StatusNoLatest(&e));
             return Ok(());
         }
     };
     let latest = &game.game_latest_version;
-    if let (Some(v), Some(State::Complete)) = (&installed, state)
-        && version_cmp(v, latest) != CmpOrdering::Less
-    {
-        report.info(&format!("Latest:    {latest} (up to date)"));
+    let up_to_date = folder.state == Some(State::Complete)
+        && installed.is_some_and(|v| version_cmp(&v, latest) != CmpOrdering::Less);
+    report.event(Event::StatusLatest {
+        version: latest,
+        up_to_date,
+    });
+    if up_to_date {
         return Ok(());
     }
-    report.info(&format!("Latest:    {latest}"));
     let release = fetch_manifest(client, server, &game, report)?;
-    let files = game_files(&release.manifest.file)?;
+    let files = latest_files(&release)?;
     let old = old_list(client, server, &game, &files, dir, report)?;
     let plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
-    report.info(&format!(
-        "Download:  {} (files: {} of {})",
-        bytes(download_size(dir, &likely)),
-        likely.len(),
-        files.len()
-    ));
+    let size = size_of(&likely, files.len(), dir);
+    report.event(Event::StatusDownload(size));
     Ok(())
 }
 
@@ -404,10 +407,10 @@ fn apply(
     report: &dyn Report,
 ) -> Result<usize> {
     let tag = server.tag();
-    fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
     lock::hold(dir)?;
     if game_running(dir) {
-        bail!("The game is running; close it to update.");
+        return Err(Error::GameRunning);
     }
     let (cdn, manifest) = (&release.cdn, &release.manifest);
     // A new install writes manifest.json first, so an interrupted one is found and resumed as
@@ -435,7 +438,7 @@ mod tests {
     use super::*;
 
     use crate::api::{Cdn, FileEntry, Manifest};
-    use crate::error::UsageError;
+    use crate::launch::CommandlineError;
     use crate::test_util::{Recorder, crc, serve_names, test_game, test_target};
 
     #[test]
@@ -450,17 +453,16 @@ mod tests {
             };
             run(Command::Status, &options, &Recorder::default()).unwrap_err()
         };
-        // --server and --path given: a usage error.
         let err = run_with(Some(Server::JP), &dir);
-        assert!(err.is::<UsageError>(), "{err:#}");
         assert!(
-            err.to_string()
-                .contains("holds an EN install, but the server is JP (from --server)")
+            matches!(&err, Error::WrongServer { tag, server: Server::JP, .. }
+                if tag == "Arknights_EN"),
+            "{err:?}"
         );
         // Mixed metadata: whichever server is chosen, the other one's metadata disagrees.
         metadata::write_manifest(&dir, "Arknights_KR", &test_game(), &[]).unwrap();
         let err = run_with(None, &dir);
-        assert!(err.is::<UsageError>(), "{err:#}");
+        assert!(matches!(err, Error::WrongServer { .. }), "{err:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -477,7 +479,10 @@ mod tests {
         };
         // Status, which reports a failed request without failing: only the check gives an error.
         let err = run(Command::Status, &options, &Recorder::default()).unwrap_err();
-        assert!(err.is::<UsageError>(), "{err:#}");
+        assert!(
+            matches!(err, Error::Commandline(CommandlineError::UnclosedQuote)),
+            "{err:?}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -656,10 +661,11 @@ mod tests {
         const MIB: u64 = 1 << 20;
         // At least 256 MiB to spare.
         assert!(check_space(MIB, Some(257 * MIB)).is_ok());
-        let err = check_space(MIB, Some(256 * MIB)).unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "not enough disk space: 1.00 MiB to download and 256.00 MiB to spare, 256.00 MiB free"
+        let err = check_space(MIB, Some(256 * MIB)).unwrap_err();
+        assert!(
+            matches!(err, Error::DiskSpace { download, margin, free }
+                if (download, margin, free) == (MIB, 256 * MIB, 256 * MIB)),
+            "{err:?}"
         );
         // 5% when that's bigger: 400 MiB of 8000 MiB.
         assert!(check_space(8000 * MIB, Some(8400 * MIB)).is_ok());

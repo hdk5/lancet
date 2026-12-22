@@ -1,5 +1,5 @@
-//! Shows events in the console: messages as lines, a download as one
-//! progress line redrawn in place, or a plain line every 5 seconds when output isn't a terminal.
+//! Shows what the work reports: events as lines of text, a download as one progress line redrawn
+//! in place, or a plain line every 5 seconds when output isn't a terminal.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use indicatif::{BinaryBytes, ProgressBar, ProgressStyle};
 
-use crate::report::{Event, Report};
+use super::text::{self, Kind};
+use crate::report::{Event, Progress, Report};
 
 pub struct Console {
     verbose: bool,
@@ -58,7 +59,7 @@ impl Console {
             .expect("valid template")
             .progress_chars("=> "),
         );
-        bar.set_message(format!("files 0/{files}"));
+        bar.set_message(text::files_done(0, files));
         bar.enable_steady_tick(Duration::from_millis(200));
         let finished = Arc::new(AtomicBool::new(false));
         if bar.is_hidden() {
@@ -82,25 +83,28 @@ impl Console {
 
 impl Report for Console {
     fn event(&self, event: Event<'_>) {
-        match event {
-            Event::Info(text) => self.print(text, false),
-            Event::Warning(text) => self.print(text, true),
-            Event::Detail(text) if self.verbose => self.print(text, false),
-            Event::Detail(_) => {}
-            Event::Retry {
-                path,
-                attempt,
-                error,
-            } if self.verbose => self.print(&format!("{path} (attempt {attempt}): {error}"), true),
-            Event::Retry { .. } => {}
-            Event::DownloadStarted { files, bytes } => self.start(files, bytes),
-            Event::Bytes(n) => self.with_bar(|d| d.bar.inc(n)),
-            Event::BytesUndone(n) => self.with_bar(|d| d.bar.dec(n)),
-            Event::FileDone => self.with_bar(|d| {
+        let (kind, text) = text::event(&event);
+        let (detail, to_stderr) = match kind {
+            Kind::Info => (false, false),
+            Kind::Warning => (false, true),
+            Kind::Detail => (true, false),
+            Kind::DetailWarning => (true, true),
+        };
+        if !text.is_empty() && (self.verbose || !detail) {
+            self.print(&text, to_stderr);
+        }
+    }
+
+    fn progress(&self, progress: Progress) {
+        match progress {
+            Progress::Started { files, bytes } => self.start(files, bytes),
+            Progress::Bytes(n) => self.with_bar(|d| d.bar.inc(n)),
+            Progress::BytesUndone(n) => self.with_bar(|d| d.bar.dec(n)),
+            Progress::FileDone => self.with_bar(|d| {
                 let done = d.done.fetch_add(1, Ordering::Relaxed) + 1;
-                d.bar.set_message(format!("files {done}/{}", d.files));
+                d.bar.set_message(text::files_done(done, d.files));
             }),
-            Event::DownloadFinished => {
+            Progress::Finished => {
                 if let Some(d) = self.download.lock().unwrap().take() {
                     d.finished.store(true, Ordering::Relaxed);
                     d.bar.finish_and_clear();

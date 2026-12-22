@@ -1,6 +1,5 @@
 //! Downloading files: several at a time, resumable, checked, retried across both CDNs.
 
-use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,13 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
 use ureq::http::StatusCode;
 use ureq::http::header::{CONTENT_RANGE, RANGE};
 
 use crate::api::Cdn;
+use crate::error::{Error, FileAction, FileError, Result, file_error};
 use crate::plan::GameFile;
-use crate::report::{Event, Report};
+use crate::report::{Event, Progress, Report};
 
 /// For each download attempt, whether to use the backup CDN: 4 tries on the primary,
 /// 3 on the backup, then 3 more on the primary, like the official launcher.
@@ -56,23 +55,48 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
-/// A failure on the local disk, such as a full disk or a file that can't be written. Unlike a
-/// network error, retrying doesn't help: it stops every download.
+/// Why a file wasn't downloaded.
 #[derive(Debug)]
-struct DiskError(String);
+pub enum DownloadError {
+    /// The local disk failed. Unlike with a network error, retrying doesn't help: it stops every
+    /// download.
+    Disk(FileError),
+    /// Another download stopped every download.
+    Stopped,
+    /// The request failed, or got an HTTP error status.
+    Request(ureq::Error),
+    /// The connection broke during the download.
+    Interrupted { url: String, error: io::Error },
+    /// A resumed download got other bytes than those asked for.
+    ContentRange { url: String, range: String },
+    /// The file has the wrong size, in bytes.
+    Size {
+        url: String,
+        expected: u64,
+        got: u64,
+    },
+    /// The file has the wrong CRC-64/XZ.
+    Checksum {
+        url: String,
+        expected: u64,
+        got: u64,
+    },
+}
 
-impl fmt::Display for DiskError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+impl From<FileError> for DownloadError {
+    fn from(e: FileError) -> Self {
+        DownloadError::Disk(e)
     }
 }
 
-/// `result`, with an error marked as a [`DiskError`] described by `what`.
-fn disk<T>(result: io::Result<T>, what: impl FnOnce() -> String) -> Result<T> {
-    result.map_err(|e| anyhow::Error::new(e).context(DiskError(what())))
+/// A file that couldn't be downloaded, with the last attempt's error.
+#[derive(Debug)]
+pub struct FailedDownload {
+    pub path: String,
+    pub error: DownloadError,
 }
 
-/// Downloads all files, reporting progress as events.
+/// Downloads all files, reporting progress.
 pub fn download_all(
     client: &ureq::Agent,
     cdn: &Cdn,
@@ -82,12 +106,12 @@ pub fn download_all(
     report: &dyn Report,
 ) -> Result<()> {
     let bytes = files.iter().map(|f| f.size).sum();
-    report.event(Event::DownloadStarted {
+    report.progress(Progress::Started {
         files: files.len(),
         bytes,
     });
     let result = download_rounds(client, cdn, source, files, dir, report);
-    report.event(Event::DownloadFinished);
+    report.progress(Progress::Finished);
     result
 }
 
@@ -105,26 +129,22 @@ fn download_rounds(
         if failed.is_empty() {
             break;
         }
-        report.warning(&format!(
-            "Retrying failed downloads: {} (round {round} of {EXTRA_ROUNDS})",
-            failed.len()
-        ));
+        report.event(Event::RetryingDownloads {
+            files: failed.len(),
+            round,
+            rounds: EXTRA_ROUNDS,
+        });
         let pending: Vec<&GameFile> = failed.into_iter().map(|(f, _)| f).collect();
         failed = download_parallel(client, cdn, source, &pending, dir, report)?;
     }
-    if !failed.is_empty() {
-        let list: Vec<String> = failed
-            .iter()
-            .take(10)
-            .map(|(f, e)| format!("  {}: {e:#}", f.path))
-            .collect();
-        bail!(
-            "failed downloads: {}; run lancet again to retry:\n{}",
-            failed.len(),
-            list.join("\n")
-        );
+    if failed.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let failed = failed.into_iter().map(|(file, error)| FailedDownload {
+        path: file.path.clone(),
+        error,
+    });
+    Err(Error::Downloads(failed.collect()))
 }
 
 /// Downloads `files` on `PARALLEL` threads. Returns the files that failed, with their errors.
@@ -136,7 +156,7 @@ fn download_parallel<'a>(
     files: &[&'a GameFile],
     dir: &Path,
     report: &dyn Report,
-) -> Result<Vec<(&'a GameFile, anyhow::Error)>> {
+) -> Result<Vec<(&'a GameFile, DownloadError)>, FileError> {
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let failed = Mutex::new(Vec::new());
@@ -149,8 +169,8 @@ fn download_parallel<'a>(
                         break;
                     }
                     match download(client, cdn, source, file, dir, &stop, report) {
-                        Ok(()) => report.event(Event::FileDone),
-                        Err(e) if e.is::<DiskError>() => {
+                        Ok(()) => report.progress(Progress::FileDone),
+                        Err(DownloadError::Disk(e)) => {
                             stop.store(true, Ordering::Relaxed);
                             fatal.lock().unwrap().get_or_insert(e);
                         }
@@ -176,18 +196,16 @@ fn download(
     dir: &Path,
     stop: &AtomicBool,
     report: &dyn Report,
-) -> Result<()> {
+) -> Result<(), DownloadError> {
     let target = dir.join(&file.path);
     if already_in_place(&target, file) {
-        report.detail(&format!("{}: already in place", file.path));
+        report.event(Event::AlreadyInPlace { path: &file.path });
         // A leftover .tmp would replace the good file at the end.
         let tmp = tmp_path(&target);
         if tmp.exists() {
-            disk(fs::remove_file(&tmp), || {
-                format!("can't delete {}", tmp.display())
-            })?;
+            fs::remove_file(&tmp).map_err(file_error(FileAction::Delete, &tmp))?;
         }
-        report.event(Event::Bytes(file.size));
+        report.progress(Progress::Bytes(file.size));
         return Ok(());
     }
     let mut last_error = None;
@@ -196,7 +214,7 @@ fn download(
             thread::sleep(Duration::from_secs(attempt.min(5) as u64));
         }
         if stop.load(Ordering::Relaxed) {
-            bail!("stopped");
+            return Err(DownloadError::Stopped);
         }
         let host = if use_backup {
             &cdn.back_up_cdn
@@ -204,23 +222,25 @@ fn download(
             &cdn.primary_cdn
         };
         let url = file_url(host, source, &file.path);
-        report.detail(&format!("{}: downloading {url}", file.path));
+        report.event(Event::Downloading {
+            path: &file.path,
+            url: &url,
+        });
         match download_once(client, &url, &target, file, stop, report) {
             Ok(()) => return Ok(()),
-            Err(e) if e.is::<DiskError>() || stop.load(Ordering::Relaxed) => return Err(e),
+            Err(e @ DownloadError::Disk(_)) => return Err(e),
+            Err(e) if stop.load(Ordering::Relaxed) => return Err(e),
             Err(e) => {
-                report.event(Event::Retry {
+                report.event(Event::DownloadFailed {
                     path: &file.path,
                     attempt: attempt + 1,
-                    error: &format!("{e:#}"),
+                    error: &e,
                 });
                 last_error = Some(e);
             }
         }
     }
-    Err(last_error
-        .expect("at least one attempt")
-        .context(format!("couldn't download {}", file.path)))
+    Err(last_error.expect("at least one attempt"))
 }
 
 /// One attempt: stream the file to `<target>.tmp` and check its size and
@@ -235,40 +255,27 @@ fn download_once(
     file: &GameFile,
     stop: &AtomicBool,
     report: &dyn Report,
-) -> Result<()> {
+) -> Result<(), DownloadError> {
     if let Some(dir) = target.parent() {
-        disk(fs::create_dir_all(dir), || {
-            format!("can't create {}", dir.display())
-        })?;
+        fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
     }
     let tmp = tmp_path(target);
-    let delete_tmp = || {
-        disk(fs::remove_file(&tmp), || {
-            format!("can't delete {}", tmp.display())
-        })
-    };
+    let delete_tmp = || fs::remove_file(&tmp).map_err(file_error(FileAction::Delete, &tmp));
     let mut size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if size > file.size {
-        report.detail(&format!(
-            "{}: the .tmp is too big; starting over",
-            file.path
-        ));
+        report.event(Event::PartialTooBig { path: &file.path });
         delete_tmp()?;
         size = 0;
     }
     // The checksum covers the whole file, so start with the bytes already downloaded.
     let mut digest = crc64fast::Digest::new();
     if size > 0 {
-        disk(hash_file_into(&mut digest, &tmp), || {
-            format!("can't read {}", tmp.display())
-        })?;
+        hash_file_into(&mut digest, &tmp).map_err(file_error(FileAction::Read, &tmp))?;
     }
     let mut counted = Counted { report, bytes: 0 };
     counted.add(size);
     if file.size == 0 {
-        disk(File::create(&tmp), || {
-            format!("can't write {}", tmp.display())
-        })?;
+        File::create(&tmp).map_err(file_error(FileAction::Write, &tmp))?;
     }
 
     if size < file.size {
@@ -279,13 +286,13 @@ fn download_once(
             }
             match request.call() {
                 Err(ureq::Error::StatusCode(416)) if size > 0 => {
-                    report.detail(&format!("{}: can't resume; starting over", file.path));
+                    report.event(Event::CantResume { path: &file.path });
                     delete_tmp()?;
                     size = 0;
                     digest = crc64fast::Digest::new();
                     counted.reset();
                 }
-                response => break response?,
+                response => break response.map_err(DownloadError::Request)?,
             }
         };
         let resumed = response.status() == StatusCode::PARTIAL_CONTENT;
@@ -297,7 +304,10 @@ fn download_once(
                 .unwrap_or_default();
             if !range.starts_with(&format!("bytes {size}-")) {
                 delete_tmp()?;
-                bail!("unexpected Content-Range {range:?} from {url}");
+                return Err(DownloadError::ContentRange {
+                    url: url.into(),
+                    range: range.into(),
+                });
             }
         } else if size > 0 {
             // The server sent the whole file instead: start over.
@@ -305,30 +315,32 @@ fn download_once(
             digest = crc64fast::Digest::new();
             counted.reset();
         }
-        let opened = OpenOptions::new()
+        let mut out = OpenOptions::new()
             .create(true)
             .write(true)
             .append(resumed)
             .truncate(!resumed)
-            .open(&tmp);
-        let mut out = disk(opened, || format!("can't write {}", tmp.display()))?;
+            .open(&tmp)
+            .map_err(file_error(FileAction::Write, &tmp))?;
         let mut body = response.into_body().into_reader();
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             if stop.load(Ordering::Relaxed) {
-                bail!("stopped");
+                return Err(DownloadError::Stopped);
             }
             // On a network error, what was written so far stays in the .tmp file for the next attempt.
             let n = body
                 .read(&mut buf)
-                .with_context(|| format!("download of {url} failed"))?;
+                .map_err(|error| DownloadError::Interrupted {
+                    url: url.into(),
+                    error,
+                })?;
             if n == 0 {
                 break;
             }
             digest.write(&buf[..n]);
-            disk(out.write_all(&buf[..n]), || {
-                format!("can't write {}", tmp.display())
-            })?;
+            out.write_all(&buf[..n])
+                .map_err(file_error(FileAction::Write, &tmp))?;
             size += n as u64;
             counted.add(n as u64);
         }
@@ -338,18 +350,20 @@ fn download_once(
         if size > file.size {
             delete_tmp()?;
         }
-        bail!(
-            "size mismatch for {url}: expected {}, got {size}",
-            file.size
-        );
+        return Err(DownloadError::Size {
+            url: url.into(),
+            expected: file.size,
+            got: size,
+        });
     }
     let crc = digest.sum64();
     if crc != file.hash {
         delete_tmp()?;
-        bail!(
-            "checksum mismatch for {url}: expected {}, got {crc}",
-            file.hash
-        );
+        return Err(DownloadError::Checksum {
+            url: url.into(),
+            expected: file.hash,
+            got: crc,
+        });
     }
     counted.keep();
     Ok(())
@@ -374,12 +388,12 @@ struct Counted<'a> {
 
 impl Counted<'_> {
     fn add(&mut self, n: u64) {
-        self.report.event(Event::Bytes(n));
+        self.report.progress(Progress::Bytes(n));
         self.bytes += n;
     }
 
     fn reset(&mut self) {
-        self.report.event(Event::BytesUndone(self.bytes));
+        self.report.progress(Progress::BytesUndone(self.bytes));
         self.bytes = 0;
     }
 
@@ -392,7 +406,7 @@ impl Counted<'_> {
 impl Drop for Counted<'_> {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.report.event(Event::BytesUndone(self.bytes));
+            self.report.progress(Progress::BytesUndone(self.bytes));
         }
     }
 }
@@ -466,7 +480,7 @@ mod tests {
     }
 
     /// One download attempt, with progress recorded and ignored.
-    fn fetch(url: &str, target: &Path, file: &GameFile) -> Result<()> {
+    fn fetch(url: &str, target: &Path, file: &GameFile) -> Result<(), DownloadError> {
         let go = AtomicBool::new(false);
         let client = crate::api::test_client();
         download_once(&client, url, target, file, &go, &Recorder::default())
@@ -491,7 +505,10 @@ mod tests {
 
         let (url, _) = serve_once("200 OK", "", b"abc");
         let err = fetch(&url, &target, &GameFile { hash: 1, ..good }).unwrap_err();
-        assert!(err.to_string().contains("checksum mismatch"), "{err:#}");
+        assert!(
+            matches!(err, DownloadError::Checksum { expected: 1, .. }),
+            "{err:?}"
+        );
         assert!(!tmp_path(&target).exists(), "a bad download is deleted");
 
         let (url, _) = serve_once("200 OK", "", b"abc");
@@ -505,7 +522,17 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(err.to_string().contains("expected 4"), "{err:#}");
+        assert!(
+            matches!(
+                err,
+                DownloadError::Size {
+                    expected: 4,
+                    got: 3,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         assert!(
             tmp_path(&target).exists(),
             "a short download is kept for resuming"
@@ -613,7 +640,7 @@ mod tests {
             &Recorder::default(),
         )
         .unwrap_err();
-        assert!(err.is::<DiskError>(), "{err:#}");
+        assert!(matches!(err, Error::File(_)), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
         fs::remove_dir_all(&dir).unwrap();
     }

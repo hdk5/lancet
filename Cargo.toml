@@ -6,7 +6,6 @@ edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
-anyhow = "1.0.105"
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
 crc64fast = "1.1.0"

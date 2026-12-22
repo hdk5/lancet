@@ -5,7 +5,6 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
 use base64::Engine;
 use md5::{Digest, Md5};
 use serde::de::DeserializeOwned;
@@ -13,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::{FileEntry, GameConfig};
+use crate::error::{FileAction, FileError, file_error};
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const CONFIG_FILE: &str = "game-launcher-config.json";
@@ -52,7 +52,12 @@ struct Config {
 }
 
 /// `manifest.json`: version info plus the server's file list as received, duplicates included.
-pub fn write_manifest(dir: &Path, tag: &str, game: &GameConfig, files: &[FileEntry]) -> Result<()> {
+pub fn write_manifest(
+    dir: &Path,
+    tag: &str,
+    game: &GameConfig,
+    files: &[FileEntry],
+) -> Result<(), FileError> {
     let files = files
         .iter()
         .map(|f| {
@@ -78,7 +83,7 @@ pub fn write_manifest(dir: &Path, tag: &str, game: &GameConfig, files: &[FileEnt
 }
 
 /// `game-launcher-config.json`: what to start and which version is installed.
-pub fn write_config(dir: &Path, tag: &str, game: &GameConfig) -> Result<()> {
+pub fn write_config(dir: &Path, tag: &str, game: &GameConfig) -> Result<(), FileError> {
     let mut config = Config {
         tag: tag.into(),
         name: game.game_start_exe_name.clone(),
@@ -250,16 +255,16 @@ fn read_object(path: &Path) -> Option<Map<String, Value>> {
 /// atomically: to a temporary file in the same folder, flushed to disk, then
 /// renamed over `path`, so `path` is always either the old file or the new one. The temporary
 /// file is `<path>.tmp`, as the official launcher names its own; the two never run at once.
-fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    let text = serde_json::to_string_pretty(value)?;
+fn write_json(path: &Path, value: &impl Serialize) -> Result<(), FileError> {
     let tmp = crate::download::tmp_path(path);
     let write = || -> std::io::Result<()> {
+        let text = serde_json::to_string_pretty(value)?;
         let mut file = fs::File::create(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()
     };
-    write().with_context(|| format!("can't write {}", tmp.display()))?;
-    crate::commit::replace(&tmp, path).with_context(|| format!("can't write {}", path.display()))
+    write().map_err(file_error(FileAction::Write, &tmp))?;
+    crate::commit::replace(&tmp, path).map_err(file_error(FileAction::Write, path))
 }
 
 #[cfg(test)]

@@ -3,13 +3,60 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::num::ParseIntError;
 use std::path::{MAIN_SEPARATOR_STR, Path};
-
-use anyhow::{Context, Result, bail};
 
 use crate::api::FileEntry;
 use crate::download::tmp_path;
 use crate::metadata;
+
+/// What's wrong with a list of the game's files: an entry of it, by its path in the list.
+#[derive(Debug)]
+pub struct FileListError {
+    pub path: String,
+    pub problem: EntryProblem,
+}
+
+/// What's wrong with an entry of a file list.
+#[derive(Debug)]
+pub enum EntryProblem {
+    /// The checksum isn't a number.
+    Hash(ParseIntError),
+    /// The size isn't a number.
+    Size(ParseIntError),
+    /// The path isn't safe to write to.
+    Path(PathProblem),
+    /// The same file was listed before, as `first`, with another checksum or size.
+    Conflict { first: String },
+}
+
+/// What's wrong with a path in a file list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathProblem {
+    /// It has no segments.
+    Empty,
+    /// It has a `.` or `..` segment.
+    DotSegment,
+    /// It has a character Windows doesn't allow in names.
+    ForbiddenCharacter,
+    /// It has a segment longer than the 255 characters NTFS allows.
+    LongSegment,
+    /// It has a segment that ends in a dot or a space, which Windows drops.
+    TrailingDotOrSpace,
+    /// It has a name Windows reads as a device.
+    DeviceName,
+}
+
+/// What's wrong with an install, as far as can be told without hashing its files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Damage {
+    /// It was never finished, or its config is damaged.
+    Incomplete,
+    /// Its `manifest.json` is missing or damaged.
+    Manifest,
+    /// This many files are missing or have the wrong size.
+    Files(usize),
+}
 
 /// A file to download: path relative to the install folder, expected CRC-64/XZ and size.
 #[derive(Clone, Debug)]
@@ -23,26 +70,24 @@ pub struct GameFile {
 /// with `/` or `//`, and the EN manifest lists many files both ways. Paths that are the same
 /// once normalized, compared case-insensitively, are one file: kept once if hash and size
 /// agree, an error otherwise.
-pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>> {
+pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut files: Vec<GameFile> = Vec::new();
     for e in entries {
-        let path = normalize_path(&e.path)?;
-        let hash = e
-            .hash
-            .parse()
-            .with_context(|| format!("bad hash for {:?}", e.path))?;
-        let size = e
-            .size
-            .parse()
-            .with_context(|| format!("bad size for {:?}", e.path))?;
+        let bad = |problem| FileListError {
+            path: e.path.clone(),
+            problem,
+        };
+        let path = normalize_path(&e.path).map_err(|p| bad(EntryProblem::Path(p)))?;
+        let hash = e.hash.parse().map_err(|e| bad(EntryProblem::Hash(e)))?;
+        let size = e.size.parse().map_err(|e| bad(EntryProblem::Size(e)))?;
         match seen.get(&path.to_lowercase()) {
             Some(&i) if (files[i].hash, files[i].size) == (hash, size) => {}
-            Some(&i) => bail!(
-                "{:?} is listed twice with different contents ({:?})",
-                e.path,
-                files[i].path
-            ),
+            Some(&i) => {
+                return Err(bad(EntryProblem::Conflict {
+                    first: files[i].path.clone(),
+                }));
+            }
             None => {
                 seen.insert(path.to_lowercase(), files.len());
                 files.push(GameFile { path, hash, size });
@@ -55,34 +100,34 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>> {
 /// The path relative to the install folder: the non-empty `/`-separated
 /// segments, joined with the system's separator. Rejects paths that could point outside the
 /// install folder or that Windows would read as something else.
-fn normalize_path(raw: &str) -> Result<String> {
+fn normalize_path(raw: &str) -> Result<String, PathProblem> {
     let segments: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
-        bail!("bad path in the file list: {raw:?} is empty");
+        return Err(PathProblem::Empty);
     }
     if let Some(problem) = segments.iter().find_map(|s| bad_segment(s)) {
-        bail!("bad path in the file list: {raw:?} {problem}");
+        return Err(problem);
     }
     Ok(segments.join(MAIN_SEPARATOR_STR))
 }
 
 /// What's wrong with a path segment, if anything.
-fn bad_segment(segment: &str) -> Option<&'static str> {
+fn bad_segment(segment: &str) -> Option<PathProblem> {
     const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
     // What Windows doesn't allow in a name, besides `/`, which separates segments.
     const FORBIDDEN: [char; 8] = ['\\', ':', '<', '>', '"', '|', '?', '*'];
     if segment == "." || segment == ".." {
-        return Some("has a . or .. segment");
+        return Some(PathProblem::DotSegment);
     }
     if segment.contains(FORBIDDEN) || segment.chars().any(char::is_control) {
-        return Some("has a character Windows doesn't allow in names");
+        return Some(PathProblem::ForbiddenCharacter);
     }
     // NTFS counts a name's length in UTF-16 code units.
     if segment.encode_utf16().count() > 255 {
-        return Some("has a segment longer than 255 characters");
+        return Some(PathProblem::LongSegment);
     }
     if segment.ends_with(['.', ' ']) {
-        return Some("has a segment that ends in a dot or a space");
+        return Some(PathProblem::TrailingDotOrSpace);
     }
     // Windows reads `NUL`, `nul.txt` or `COM1 .log` as a device.
     let stem = segment
@@ -96,7 +141,7 @@ fn bad_segment(segment: &str) -> Option<&'static str> {
             .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
     };
     if RESERVED.contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
-        return Some("uses a reserved device name");
+        return Some(PathProblem::DeviceName);
     }
     None
 }
@@ -195,16 +240,16 @@ pub fn download_size(dir: &Path, files: &[&GameFile]) -> u64 {
 /// The pre-launch check, like the official launcher's start check: whether
 /// every file in the local `manifest.json` exists with the right size. No hashing, so it's quick.
 /// Returns what's wrong, if anything. Without a usable `manifest.json`, a repair checks every file.
-pub fn damaged(dir: &Path) -> Option<String> {
+pub fn damaged(dir: &Path) -> Option<Damage> {
     let files = match game_files(&metadata::old_files(dir)) {
         Ok(files) if !files.is_empty() => files,
-        _ => return Some(format!("{} is missing or damaged", metadata::MANIFEST_FILE)),
+        _ => return Some(Damage::Manifest),
     };
     let bad = files
         .iter()
         .filter(|f| !fs::metadata(dir.join(&f.path)).is_ok_and(|m| m.len() == f.size))
         .count();
-    (bad > 0).then(|| format!("missing or wrong-size files: {bad}"))
+    (bad > 0).then_some(Damage::Files(bad))
 }
 
 #[cfg(test)]
@@ -216,10 +261,7 @@ mod tests {
     #[test]
     fn pre_launch_check() {
         let dir = test_target("pre-launch").parent().unwrap().to_path_buf();
-        assert_eq!(
-            damaged(&dir).unwrap(),
-            "manifest.json is missing or damaged"
-        );
+        assert_eq!(damaged(&dir), Some(Damage::Manifest));
         let entries = [
             FileEntry {
                 path: "//a/x.dll".into(),
@@ -233,10 +275,10 @@ mod tests {
             },
         ];
         metadata::write_manifest(&dir, "Arknights_EN", &test_game(), &entries).unwrap();
-        assert_eq!(damaged(&dir).unwrap(), "missing or wrong-size files: 1");
+        assert_eq!(damaged(&dir), Some(Damage::Files(1)));
         fs::create_dir(dir.join("a")).unwrap();
         fs::write(dir.join("a/x.dll"), "ab").unwrap();
-        assert!(damaged(&dir).is_some(), "wrong size");
+        assert_eq!(damaged(&dir), Some(Damage::Files(1)), "wrong size");
         fs::write(dir.join("a/x.dll"), "abc").unwrap();
         assert_eq!(damaged(&dir), None);
         fs::remove_dir_all(&dir).unwrap();
@@ -345,9 +387,10 @@ mod tests {
         assert_eq!(paths, [sep("a/x.dll"), sep("b")]);
         // A different hash: the list is invalid.
         let err = game_files(&[entry("//a/x.dll", "1"), entry("/A/x.dll", "2")]).unwrap_err();
+        assert_eq!(err.path, "/A/x.dll");
         assert!(
-            err.to_string().contains("\"/A/x.dll\" is listed twice"),
-            "{err:#}"
+            matches!(&err.problem, EntryProblem::Conflict { first } if *first == sep("a/x.dll")),
+            "{err:?}"
         );
     }
 
@@ -368,35 +411,37 @@ mod tests {
         // Up to 255 UTF-16 code units per segment, as NTFS counts them.
         let longest = format!("/a/{}", "é".repeat(255));
         assert!(normalize_path(&longest).is_ok());
-        let err = normalize_path(&format!("{longest}x")).unwrap_err();
-        assert!(err.to_string().contains("longer than 255"), "{err:#}");
-        for bad in [
-            "",
-            "/",
-            "//",
-            "/a/../b",
-            "/./a",
-            "C:/x",
-            "/a\\..\\b",
-            "//server\\share",
-            "/a<b",
-            "/a>b",
-            "/a\"b",
-            "/a|b",
-            "/a?b",
-            "/a*b",
-            "/a\tb",
-            "/a/b.",
-            "/a/b ",
-            "/a./b",
-            "/CON",
-            "/a/nul.txt",
-            "/Com1",
-            "/lpt9.log",
-            "/aux .txt",
+        assert_eq!(
+            normalize_path(&format!("{longest}x")),
+            Err(PathProblem::LongSegment)
+        );
+        use PathProblem::*;
+        for (bad, problem) in [
+            ("", Empty),
+            ("/", Empty),
+            ("//", Empty),
+            ("/a/../b", DotSegment),
+            ("/./a", DotSegment),
+            ("C:/x", ForbiddenCharacter),
+            ("/a\\..\\b", ForbiddenCharacter),
+            ("//server\\share", ForbiddenCharacter),
+            ("/a<b", ForbiddenCharacter),
+            ("/a>b", ForbiddenCharacter),
+            ("/a\"b", ForbiddenCharacter),
+            ("/a|b", ForbiddenCharacter),
+            ("/a?b", ForbiddenCharacter),
+            ("/a*b", ForbiddenCharacter),
+            ("/a\tb", ForbiddenCharacter),
+            ("/a/b.", TrailingDotOrSpace),
+            ("/a/b ", TrailingDotOrSpace),
+            ("/a./b", TrailingDotOrSpace),
+            ("/CON", DeviceName),
+            ("/a/nul.txt", DeviceName),
+            ("/Com1", DeviceName),
+            ("/lpt9.log", DeviceName),
+            ("/aux .txt", DeviceName),
         ] {
-            let err = normalize_path(bad).unwrap_err();
-            assert!(err.to_string().contains(&format!("{bad:?}")), "{err:#}");
+            assert_eq!(normalize_path(bad), Err(problem), "{bad:?}");
         }
     }
 }

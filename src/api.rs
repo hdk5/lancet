@@ -4,14 +4,14 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use ureq::http::StatusCode;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-use crate::report::Report;
+use crate::error::{Error, Result};
+use crate::report::{Event, Report};
 use crate::server::Server;
 
 /// The salt the official launcher signs API requests with.
@@ -46,6 +46,53 @@ struct ApiResponse {
     msg: String,
     #[serde(default)]
     data: serde_json::Value,
+}
+
+/// Why a request failed.
+#[derive(Debug)]
+pub enum RequestError {
+    /// No answer that could be read, or for a file list, an HTTP error status.
+    Http(ureq::Error),
+    /// The API answered, but not with what was asked for.
+    Reply {
+        url: String,
+        status: StatusCode,
+        problem: ReplyProblem,
+    },
+}
+
+/// What's wrong with a reply of the API.
+#[derive(Debug)]
+pub enum ReplyProblem {
+    /// It isn't the API's envelope.
+    Unreadable(ureq::Error),
+    /// The server's own error.
+    Refused { code: i64, msg: String },
+    /// A success that carries nothing.
+    NoData,
+    /// A success that carries something else.
+    Unexpected(serde_json::Error),
+}
+
+impl From<ureq::Error> for RequestError {
+    fn from(e: ureq::Error) -> Self {
+        RequestError::Http(e)
+    }
+}
+
+/// Why the official launcher's update feed gave no version.
+#[derive(Debug)]
+pub enum FeedError {
+    Request(ureq::Error),
+    NoVersion,
+}
+
+/// What an address the API gave is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Address {
+    Cdn,
+    BackupCdn,
+    FileList,
 }
 
 #[derive(Deserialize)]
@@ -102,8 +149,8 @@ pub fn fetch_manifest(
         "/api/launcher/advanced/game/download/cdn",
         report,
     )?;
-    require_https("the CDN", &cdn.primary_cdn)?;
-    require_https("the backup CDN", &cdn.back_up_cdn)?;
+    require_https(Address::Cdn, &cdn.primary_cdn)?;
+    require_https(Address::BackupCdn, &cdn.back_up_cdn)?;
     let manifest = fetch_file_list(
         client,
         server,
@@ -129,27 +176,33 @@ pub fn fetch_file_list(
     let manifest_url: ManifestUrl = api_get_query(client, server, path, &query, report)?;
     // A version the server doesn't know gets a reply without a URL, not an error.
     if manifest_url.url.is_empty() {
-        bail!("the server has no file list for {version}");
+        return Err(Error::NoFileList {
+            version: version.into(),
+        });
     }
-    require_https("the file list", &manifest_url.url)?;
-    with_retries(report, || {
+    require_https(Address::FileList, &manifest_url.url)?;
+    let manifest = with_retries(report, || {
         let mut response = client.get(&manifest_url.url).call()?;
         Ok(response.body_mut().read_json()?)
-    })
+    })?;
+    Ok(manifest)
 }
 
 /// Runs `request`, and again after each of `RETRY_WAITS` if it fails in a way that may pass, with
-/// a warning, since the user waits meanwhile. File downloads have retries of their own.
-fn with_retries<T>(report: &dyn Report, mut request: impl FnMut() -> Result<T>) -> Result<T> {
+/// an event, since the user waits meanwhile. File downloads have retries of their own.
+fn with_retries<T>(
+    report: &dyn Report,
+    mut request: impl FnMut() -> Result<T, RequestError>,
+) -> Result<T, RequestError> {
     let started = Instant::now();
     for (i, wait) in RETRY_WAITS.into_iter().enumerate() {
         match request() {
             Err(e) if may_pass(&e) && started.elapsed() < RETRY_FOR => {
-                report.warning(&format!(
-                    "Request failed: {e:#}; retrying (attempt {} of {})",
-                    i + 2,
-                    RETRY_WAITS.len() + 1
-                ));
+                report.event(Event::RequestRetry {
+                    error: &e,
+                    attempt: i + 2,
+                    attempts: RETRY_WAITS.len() + 1,
+                });
                 thread::sleep(wait);
             }
             result => return result,
@@ -160,12 +213,24 @@ fn with_retries<T>(report: &dyn Report, mut request: impl FnMut() -> Result<T>) 
 
 /// Whether the request that failed with `e` may work when tried again: the connection failed or
 /// broke, or the server had a problem of its own. An answer that says no doesn't change.
-fn may_pass(e: &anyhow::Error) -> bool {
-    match e.downcast_ref::<ureq::Error>() {
-        Some(ureq::Error::StatusCode(status)) => *status == 429 || *status >= 500,
+fn may_pass(e: &RequestError) -> bool {
+    let server_problem = |status: u16| status == 429 || status >= 500;
+    let e = match e {
+        RequestError::Reply { status, .. } if !status.is_success() => {
+            return server_problem(status.as_u16());
+        }
+        RequestError::Http(e) => e,
+        RequestError::Reply {
+            problem: ReplyProblem::Unreadable(e),
+            ..
+        } => e,
+        RequestError::Reply { .. } => return false,
+    };
+    match e {
+        ureq::Error::StatusCode(status) => server_problem(*status),
         // A connection that broke while JSON was being read from it.
-        Some(ureq::Error::Json(e)) => e.is_io() || e.is_eof(),
-        Some(e) => matches!(
+        ureq::Error::Json(e) => e.is_io() || e.is_eof(),
+        _ => matches!(
             e,
             ureq::Error::Io(_)
                 | ureq::Error::Timeout(_)
@@ -173,20 +238,20 @@ fn may_pass(e: &anyhow::Error) -> bool {
                 | ureq::Error::ConnectionFailed
                 | ureq::Error::Protocol(_)
         ),
-        None => false,
     }
 }
 
-/// Stops unless `url`, an address the API gave for `what`, is HTTPS. Files are checked only
+/// Stops unless `url`, the one the API gave for `address`, is HTTPS. Files are checked only
 /// with CRC-64, which can be forged on purpose, so they're only as safe as the connection.
-fn require_https(what: &str, url: &str) -> Result<()> {
+fn require_https(address: Address, url: &str) -> Result<()> {
     if !url
         .get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
     {
-        bail!(
-            "the server gave {what} as {url}, which isn't HTTPS; lancet only downloads over HTTPS"
-        );
+        return Err(Error::NotHttps {
+            address,
+            url: url.into(),
+        });
     }
     Ok(())
 }
@@ -242,7 +307,8 @@ fn api_get_query<T: DeserializeOwned>(
     report: &dyn Report,
 ) -> Result<T> {
     let url = format!("{}{path}", server.api());
-    with_retries(report, || api_request(client, server, &url, query))
+    let data = with_retries(report, || api_request(client, server, &url, query))?;
+    Ok(data)
 }
 
 /// One attempt at an API request.
@@ -251,7 +317,7 @@ fn api_request<T: DeserializeOwned>(
     server: Server,
     url: &str,
     query: &[(&str, &str)],
-) -> Result<T> {
+) -> Result<T, RequestError> {
     // An HTTP error status may still carry the envelope, with the server's message.
     let mut response = client
         .get(url)
@@ -265,32 +331,33 @@ fn api_request<T: DeserializeOwned>(
         )
         .call()?;
     let status = response.status();
-    let reply = match response.body_mut().read_json::<ApiResponse>() {
-        Ok(reply) => reply,
-        Err(_) if !status.is_success() => return Err(status_error(status, url.to_string())),
-        Err(e) => return Err(e).with_context(|| format!("unexpected response from {url}")),
+    let problem = match response.body_mut().read_json() {
+        Ok(reply) => match unwrap_reply(reply) {
+            Ok(data) => return Ok(data),
+            Err(problem) => problem,
+        },
+        Err(e) => ReplyProblem::Unreadable(e),
     };
-    unwrap_reply(url, reply).map_err(|e| match status.is_success() {
-        true => e,
-        false => status_error(status, format!("{e:#}")),
+    Err(RequestError::Reply {
+        url: url.into(),
+        status,
+        problem,
     })
 }
 
-/// An error for an HTTP error status, described by `what`: the status says whether it may pass.
-fn status_error(status: StatusCode, what: String) -> anyhow::Error {
-    anyhow::Error::new(ureq::Error::StatusCode(status.as_u16())).context(what)
-}
-
-/// The `data` of a reply from `url`, or the server's error: `code` is checked before `data` is
-/// read as `T`.
-fn unwrap_reply<T: DeserializeOwned>(url: &str, reply: ApiResponse) -> Result<T> {
+/// The `data` of a reply, or what's wrong with it: `code` is checked before `data` is read
+/// as `T`.
+fn unwrap_reply<T: DeserializeOwned>(reply: ApiResponse) -> Result<T, ReplyProblem> {
     if reply.code != 200 {
-        bail!("{url}: server error {}: {}", reply.code, reply.msg);
+        return Err(ReplyProblem::Refused {
+            code: reply.code,
+            msg: reply.msg,
+        });
     }
     if reply.data.is_null() {
-        bail!("{url}: response has no data");
+        return Err(ReplyProblem::NoData);
     }
-    serde_json::from_value(reply.data).with_context(|| format!("unexpected response from {url}"))
+    serde_json::from_value(reply.data).map_err(ReplyProblem::Unexpected)
 }
 
 fn unix_time() -> u64 {
@@ -305,27 +372,30 @@ fn unix_time() -> u64 {
 /// read, requests carry `FALLBACK_LAUNCHER_VERSION`.
 pub fn read_launcher_version(client: &ureq::Agent, server: Server, report: &dyn Report) {
     let url = server.launcher_feed();
-    let version =
-        read_feed(client, url).and_then(|feed| feed_version(&feed).context("no version in it"));
+    let version = read_feed(client, url)
+        .map_err(FeedError::Request)
+        .and_then(|feed| feed_version(&feed).ok_or(FeedError::NoVersion));
     match version {
         Ok(version) => {
-            report.detail(&format!("Official launcher version {version}, from {url}"));
-            let _ = LAUNCHER_VERSION.set(version);
+            let version = LAUNCHER_VERSION.get_or_init(|| version);
+            report.event(Event::LauncherVersion { version, url });
         }
-        Err(e) => report.detail(&format!(
-            "Couldn't read {url}, so sending launcher version {FALLBACK_LAUNCHER_VERSION}: {e:#}"
-        )),
+        Err(error) => report.event(Event::NoLauncherVersion {
+            url,
+            fallback: FALLBACK_LAUNCHER_VERSION,
+            error: &error,
+        }),
     }
 }
 
 /// The text of the update feed at `url`, if it arrives within [`FEED_TIMEOUT`].
-fn read_feed(client: &ureq::Agent, url: &str) -> Result<String> {
+fn read_feed(client: &ureq::Agent, url: &str) -> Result<String, ureq::Error> {
     let request = client
         .get(url)
         .config()
         .timeout_global(Some(FEED_TIMEOUT))
         .build();
-    Ok(request.call()?.body_mut().read_to_string()?)
+    request.call()?.body_mut().read_to_string()
 }
 
 /// The `version:` line of a `latest.yml` feed, if it looks like a version: it goes into the
@@ -367,32 +437,38 @@ mod tests {
 
     #[test]
     fn api_replies() {
-        let url = "https://api.example/x";
-        let reply = |json: &str| serde_json::from_str::<ApiResponse>(json).unwrap();
-        let unwrap = |json: &str| unwrap_reply::<Cdn>(url, reply(json));
+        let unwrap =
+            |json: &str| unwrap_reply::<Cdn>(serde_json::from_str::<ApiResponse>(json).unwrap());
 
         let ok = unwrap(r#"{"code":200,"msg":"","data":{"primary_cdn":"a","back_up_cdn":"b"}}"#);
         assert_eq!(ok.unwrap().back_up_cdn, "b");
         // An error's data doesn't fit, but its message still comes through.
-        let err = unwrap(r#"{"code":500,"msg":"try again later","data":{}}"#)
-            .err()
-            .unwrap();
-        assert_eq!(
-            err.to_string(),
-            "https://api.example/x: server error 500: try again later"
-        );
-        let err = unwrap(r#"{"code":401}"#).err().unwrap();
-        assert_eq!(err.to_string(), "https://api.example/x: server error 401: ");
-        // Success without data, or with data of the wrong shape.
-        let err = unwrap(r#"{"code":200,"msg":"ok"}"#).err().unwrap();
-        assert!(err.to_string().ends_with("response has no data"), "{err:#}");
-        let err = unwrap(r#"{"code":200,"data":{"primary_cdn":1}}"#)
-            .err()
-            .unwrap();
+        let err = unwrap(r#"{"code":500,"msg":"try again later","data":{}}"#).err();
         assert!(
-            err.to_string().starts_with("unexpected response"),
-            "{err:#}"
+            matches!(&err, Some(ReplyProblem::Refused { code: 500, msg }) if msg == "try again later"),
+            "{err:?}"
         );
+        let err = unwrap(r#"{"code":401}"#).err();
+        assert!(
+            matches!(&err, Some(ReplyProblem::Refused { code: 401, msg }) if msg.is_empty()),
+            "{err:?}"
+        );
+        // Success without data, or with data of the wrong shape.
+        let err = unwrap(r#"{"code":200,"msg":"ok"}"#).err();
+        assert!(matches!(err, Some(ReplyProblem::NoData)), "{err:?}");
+        let err = unwrap(r#"{"code":200,"data":{"primary_cdn":1}}"#).err();
+        assert!(matches!(err, Some(ReplyProblem::Unexpected(_))), "{err:?}");
+    }
+
+    /// The server's message in an error reply.
+    fn message(e: &RequestError) -> Option<&str> {
+        match e {
+            RequestError::Reply {
+                problem: ReplyProblem::Refused { msg, .. },
+                ..
+            } => Some(msg),
+            _ => None,
+        }
     }
 
     #[test]
@@ -406,7 +482,7 @@ mod tests {
             });
             // The server ends once every response is sent: each was asked for.
             let requests = server.join().unwrap().len();
-            assert_eq!(report.warnings().len(), requests - 1);
+            assert_eq!(report.request_retries(), requests - 1);
             result.map(|cdn| cdn.primary_cdn)
         };
         // The server's own problems, with and without the envelope, then an answer.
@@ -421,11 +497,11 @@ mod tests {
         let refused = br#"{"code":100400,"msg":"bad sign"}"#;
         for status in ["200 OK", "400 Bad Request"] {
             let err = get(vec![(status, "", &refused[..])]).unwrap_err();
-            assert!(format!("{err:#}").contains("bad sign"), "{err:#}");
+            assert_eq!(message(&err), Some("bad sign"), "{err:?}");
         }
         // So does the last attempt's error.
         let err = get(vec![("500 Internal Server Error", "", &failed[..]); 3]).unwrap_err();
-        assert!(format!("{err:#}").contains("try later"), "{err:#}");
+        assert_eq!(message(&err), Some("try later"), "{err:?}");
         // A connection that fails.
         let refused = test_client().get("http://127.0.0.1:1/").call().unwrap_err();
         assert!(may_pass(&refused.into()));
@@ -433,11 +509,14 @@ mod tests {
 
     #[test]
     fn https_only() {
-        require_https("the CDN", "https://cdn.example").unwrap();
-        require_https("the CDN", "HTTPS://cdn.example/x").unwrap();
+        require_https(Address::Cdn, "https://cdn.example").unwrap();
+        require_https(Address::Cdn, "HTTPS://cdn.example/x").unwrap();
         for bad in ["http://cdn.example", "cdn.example", "", "ftp://cdn.example"] {
-            let err = require_https("the CDN", bad).unwrap_err().to_string();
-            assert!(err.contains("isn't HTTPS"), "{err}");
+            let err = require_https(Address::Cdn, bad).unwrap_err();
+            assert!(
+                matches!(&err, Error::NotHttps { address: Address::Cdn, url } if url == bad),
+                "{err:?}"
+            );
         }
         // The client itself refuses plain HTTP, redirects included, before connecting.
         let err = client().get("http://127.0.0.1:1/").call().unwrap_err();
@@ -473,7 +552,7 @@ mod tests {
         let url = format!("http://{}/latest.yml", listener.local_addr().unwrap());
         let started = std::time::Instant::now();
         let err = read_feed(&test_client(), &url).unwrap_err();
-        assert!(err.to_string().contains("timeout"), "{err:#}");
+        assert!(matches!(err, ureq::Error::Timeout(_)), "{err:?}");
         assert!(started.elapsed() < FEED_TIMEOUT * 2);
     }
 
