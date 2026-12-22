@@ -1,12 +1,14 @@
 //! The launcher API: signed requests and what they return.
 
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use ureq::http::StatusCode;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::report::Report;
@@ -21,6 +23,13 @@ const FALLBACK_LAUNCHER_VERSION: &str = "1.8.1";
 /// How long reading the update feed may take in all. It's only for the version above, so a slow
 /// connection shouldn't hold everything else up.
 const FEED_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait before each further attempt at a request that failed.
+const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
+/// No further attempt starts this long after the first one: when connecting takes until its
+/// timeout, one more attempt is enough.
+const RETRY_FOR: Duration = Duration::from_secs(20);
 
 /// The official launcher's current version, once read from its update feed.
 static LAUNCHER_VERSION: OnceLock<String> = OnceLock::new();
@@ -81,8 +90,18 @@ pub struct FileEntry {
 }
 
 /// The CDN hosts and the file list of the version in `game`.
-pub fn fetch_manifest(client: &ureq::Agent, server: Server, game: &GameConfig) -> Result<Release> {
-    let cdn: Cdn = api_get(client, server, "/api/launcher/advanced/game/download/cdn")?;
+pub fn fetch_manifest(
+    client: &ureq::Agent,
+    server: Server,
+    game: &GameConfig,
+    report: &dyn Report,
+) -> Result<Release> {
+    let cdn: Cdn = api_get(
+        client,
+        server,
+        "/api/launcher/advanced/game/download/cdn",
+        report,
+    )?;
     require_https("the CDN", &cdn.primary_cdn)?;
     require_https("the backup CDN", &cdn.back_up_cdn)?;
     let manifest = fetch_file_list(
@@ -90,6 +109,7 @@ pub fn fetch_manifest(client: &ureq::Agent, server: Server, game: &GameConfig) -
         server,
         &game.game_latest_version,
         &game.game_latest_file_path,
+        report,
     )?;
     Ok(Release { cdn, manifest })
 }
@@ -100,22 +120,61 @@ pub fn fetch_file_list(
     server: Server,
     version: &str,
     basis: &str,
+    report: &dyn Report,
 ) -> Result<Manifest> {
     // Both may come from the local manifest.json, so ureq encodes them: a `&`, `#` or space must
     // stay part of the value.
     let query = [("version", version), ("file_path", basis)];
-    let manifest_url: ManifestUrl =
-        api_get_query(client, server, "/api/launcher/game/config/json", &query)?;
+    let path = "/api/launcher/game/config/json";
+    let manifest_url: ManifestUrl = api_get_query(client, server, path, &query, report)?;
     // A version the server doesn't know gets a reply without a URL, not an error.
     if manifest_url.url.is_empty() {
         bail!("the server has no file list for {version}");
     }
     require_https("the file list", &manifest_url.url)?;
-    Ok(client
-        .get(&manifest_url.url)
-        .call()?
-        .body_mut()
-        .read_json()?)
+    with_retries(report, || {
+        let mut response = client.get(&manifest_url.url).call()?;
+        Ok(response.body_mut().read_json()?)
+    })
+}
+
+/// Runs `request`, and again after each of `RETRY_WAITS` if it fails in a way that may pass, with
+/// a warning, since the user waits meanwhile. File downloads have retries of their own.
+fn with_retries<T>(report: &dyn Report, mut request: impl FnMut() -> Result<T>) -> Result<T> {
+    let started = Instant::now();
+    for (i, wait) in RETRY_WAITS.into_iter().enumerate() {
+        match request() {
+            Err(e) if may_pass(&e) && started.elapsed() < RETRY_FOR => {
+                report.warning(&format!(
+                    "Request failed: {e:#}; retrying (attempt {} of {})",
+                    i + 2,
+                    RETRY_WAITS.len() + 1
+                ));
+                thread::sleep(wait);
+            }
+            result => return result,
+        }
+    }
+    request()
+}
+
+/// Whether the request that failed with `e` may work when tried again: the connection failed or
+/// broke, or the server had a problem of its own. An answer that says no doesn't change.
+fn may_pass(e: &anyhow::Error) -> bool {
+    match e.downcast_ref::<ureq::Error>() {
+        Some(ureq::Error::StatusCode(status)) => *status == 429 || *status >= 500,
+        // A connection that broke while JSON was being read from it.
+        Some(ureq::Error::Json(e)) => e.is_io() || e.is_eof(),
+        Some(e) => matches!(
+            e,
+            ureq::Error::Io(_)
+                | ureq::Error::Timeout(_)
+                | ureq::Error::HostNotFound
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::Protocol(_)
+        ),
+        None => false,
+    }
 }
 
 /// Stops unless `url`, an address the API gave for `what`, is HTTPS. Files are checked only
@@ -165,8 +224,13 @@ fn agent(https_only: bool) -> ureq::Agent {
 }
 
 /// GET an API endpoint and unwrap its `{code, msg, data}` envelope.
-pub fn api_get<T: DeserializeOwned>(client: &ureq::Agent, server: Server, path: &str) -> Result<T> {
-    api_get_query(client, server, path, &[])
+pub fn api_get<T: DeserializeOwned>(
+    client: &ureq::Agent,
+    server: Server,
+    path: &str,
+    report: &dyn Report,
+) -> Result<T> {
+    api_get_query(client, server, path, &[], report)
 }
 
 /// [`api_get`] with query parameters, which ureq encodes.
@@ -175,11 +239,22 @@ fn api_get_query<T: DeserializeOwned>(
     server: Server,
     path: &str,
     query: &[(&str, &str)],
+    report: &dyn Report,
 ) -> Result<T> {
     let url = format!("{}{path}", server.api());
+    with_retries(report, || api_request(client, server, &url, query))
+}
+
+/// One attempt at an API request.
+fn api_request<T: DeserializeOwned>(
+    client: &ureq::Agent,
+    server: Server,
+    url: &str,
+    query: &[(&str, &str)],
+) -> Result<T> {
     // An HTTP error status may still carry the envelope, with the server's message.
     let mut response = client
-        .get(&url)
+        .get(url)
         .query_pairs(query.iter().copied())
         .config()
         .http_status_as_error(false)
@@ -192,10 +267,18 @@ fn api_get_query<T: DeserializeOwned>(
     let status = response.status();
     let reply = match response.body_mut().read_json::<ApiResponse>() {
         Ok(reply) => reply,
-        Err(_) if !status.is_success() => bail!("{url}: HTTP {status}"),
+        Err(_) if !status.is_success() => return Err(status_error(status, url.to_string())),
         Err(e) => return Err(e).with_context(|| format!("unexpected response from {url}")),
     };
-    unwrap_reply(&url, reply)
+    unwrap_reply(url, reply).map_err(|e| match status.is_success() {
+        true => e,
+        false => status_error(status, format!("{e:#}")),
+    })
+}
+
+/// An error for an HTTP error status, described by `what`: the status says whether it may pass.
+fn status_error(status: StatusCode, what: String) -> anyhow::Error {
+    anyhow::Error::new(ureq::Error::StatusCode(status.as_u16())).context(what)
 }
 
 /// The `data` of a reply from `url`, or the server's error: `code` is checked before `data` is
@@ -280,6 +363,8 @@ fn auth_header(tag: &str, version: &str, time: u64) -> String {
 mod tests {
     use super::*;
 
+    use crate::test_util::{Recorder, serve};
+
     #[test]
     fn api_replies() {
         let url = "https://api.example/x";
@@ -308,6 +393,42 @@ mod tests {
             err.to_string().starts_with("unexpected response"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn requests_are_retried() {
+        let ok = r#"{"code":200,"data":{"primary_cdn":"a","back_up_cdn":"b"}}"#.as_bytes();
+        let get = |responses| {
+            let (url, server) = serve(responses);
+            let report = Recorder::default();
+            let result = with_retries(&report, || {
+                api_request::<Cdn>(&test_client(), Server::EN, &url, &[])
+            });
+            // The server ends once every response is sent: each was asked for.
+            let requests = server.join().unwrap().len();
+            assert_eq!(report.warnings().len(), requests - 1);
+            result.map(|cdn| cdn.primary_cdn)
+        };
+        // The server's own problems, with and without the envelope, then an answer.
+        let failed = br#"{"code":500,"msg":"try later","data":{}}"#;
+        let responses = vec![
+            ("503 Service Unavailable", "", &b"busy"[..]),
+            ("500 Internal Server Error", "", failed),
+            ("200 OK", "", ok),
+        ];
+        assert_eq!(get(responses).unwrap(), "a");
+        // An answer that says no is final, and keeps the server's message.
+        let refused = br#"{"code":100400,"msg":"bad sign"}"#;
+        for status in ["200 OK", "400 Bad Request"] {
+            let err = get(vec![(status, "", &refused[..])]).unwrap_err();
+            assert!(format!("{err:#}").contains("bad sign"), "{err:#}");
+        }
+        // So does the last attempt's error.
+        let err = get(vec![("500 Internal Server Error", "", &failed[..]); 3]).unwrap_err();
+        assert!(format!("{err:#}").contains("try later"), "{err:#}");
+        // A connection that fails.
+        let refused = test_client().get("http://127.0.0.1:1/").call().unwrap_err();
+        assert!(may_pass(&refused.into()));
     }
 
     #[test]

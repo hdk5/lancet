@@ -417,7 +417,7 @@ mod tests {
     use super::*;
 
     use crate::commit::replace_files;
-    use crate::test_util::{Recorder, crc, serve_names, test_target};
+    use crate::test_util::{Recorder, crc, serve, serve_names, test_target};
 
     #[test]
     fn files_already_in_place_are_skipped() {
@@ -450,33 +450,6 @@ mod tests {
         };
         assert!(!already_in_place(&dir.join("x.dll"), &other));
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// A response to send: status line, extra headers and body.
-    type Response = (&'static str, &'static str, &'static [u8]);
-
-    /// Answers HTTP requests on a local port with `responses`, one each, in order. Returns the
-    /// URL and a handle that yields the requests it received.
-    fn serve(responses: Vec<Response>) -> (String, thread::JoinHandle<Vec<String>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/file", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            let mut requests = Vec::new();
-            for (status, headers, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 4096];
-                let n = stream.read(&mut request).unwrap();
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(body).unwrap();
-                requests.push(String::from_utf8_lossy(&request[..n]).to_lowercase());
-            }
-            requests
-        });
-        (url, server)
     }
 
     /// Answers one HTTP request; the handle yields the request.
@@ -688,8 +661,14 @@ mod tests {
         }
         let client = crate::api::test_client();
         for server in Server::ALL {
-            let game: GameConfig = api_get(&client, server, "/api/launcher/game/config").unwrap();
-            let release = fetch_manifest(&client, server, &game).unwrap();
+            let game: GameConfig = api_get(
+                &client,
+                server,
+                "/api/launcher/game/config",
+                &Recorder::default(),
+            )
+            .unwrap();
+            let release = fetch_manifest(&client, server, &game, &Recorder::default()).unwrap();
             let files = game_files(&release.manifest.file).unwrap();
             let file = files
                 .iter()

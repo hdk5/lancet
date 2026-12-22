@@ -33,16 +33,21 @@ pub fn test_target(name: &str) -> PathBuf {
     dir.join("file")
 }
 
-/// Records reported progress, and ignores everything else.
+/// Records reported progress and warnings, and ignores everything else.
 #[derive(Default)]
 pub struct Recorder {
     bytes: std::sync::atomic::AtomicI64,
+    warnings: std::sync::Mutex<Vec<String>>,
 }
 
 impl Recorder {
     /// Bytes counted as downloaded.
     pub fn bytes(&self) -> u64 {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed) as u64
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.lock().unwrap().clone()
     }
 }
 
@@ -53,9 +58,40 @@ impl crate::report::Report for Recorder {
         match event {
             Event::Bytes(n) => self.bytes.fetch_add(n as i64, Ordering::Relaxed),
             Event::BytesUndone(n) => self.bytes.fetch_sub(n as i64, Ordering::Relaxed),
+            Event::Warning(text) => {
+                self.warnings.lock().unwrap().push(text.into());
+                0
+            }
             _ => 0,
         };
     }
+}
+
+/// A response to send: status line, extra headers and body.
+pub type Response = (&'static str, &'static str, &'static [u8]);
+
+/// Answers HTTP requests on a local port with `responses`, one each, in order. Returns the
+/// URL and a handle that yields the requests it received.
+pub fn serve(responses: Vec<Response>) -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for (status, headers, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            requests.push(String::from_utf8_lossy(&request[..n]).to_lowercase());
+        }
+        requests
+    });
+    (url, server)
 }
 
 /// Serves any number of HTTP requests on a local port; each response body is the requested

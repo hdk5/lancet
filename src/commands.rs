@@ -136,7 +136,7 @@ fn install_or_update(
 ) -> Result<()> {
     let tag = server.tag();
     let installed = metadata::installed(dir, tag).map(|i| i.version);
-    let game: GameConfig = match api_get(client, server, "/api/launcher/game/config") {
+    let game: GameConfig = match api_get(client, server, "/api/launcher/game/config", report) {
         Ok(game) => game,
         Err(e) if launching && installed.is_some() => {
             report.warning(&format!("Couldn't check for updates: {e:#}"));
@@ -185,7 +185,7 @@ fn update(
     full: bool,
     report: &dyn Report,
 ) -> Result<()> {
-    let release = fetch_manifest(client, server, game)?;
+    let release = fetch_manifest(client, server, game, report)?;
     let files = game_files(&release.manifest.file)?;
     let old = old_list(client, server, game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
@@ -266,7 +266,7 @@ fn old_list(
         return Ok(latest.to_vec());
     }
     report.detail(&format!("Getting the file list of {version}"));
-    match fetch_file_list(client, server, &version, &basis) {
+    match fetch_file_list(client, server, &version, &basis, report) {
         Ok(manifest) => game_files(&manifest.file)
             .with_context(|| format!("the file list of {version} is invalid")),
         Err(e) => {
@@ -305,12 +305,12 @@ fn check_space(size: u64, free: Option<u64>) -> Result<()> {
 /// install is updated on the way, as `update` would, and says so.
 fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report) -> Result<()> {
     let tag = server.tag();
-    let game: GameConfig = api_get(client, server, "/api/launcher/game/config")?;
+    let game: GameConfig = api_get(client, server, "/api/launcher/game/config", report)?;
     let latest = &game.game_latest_version;
     let outdated = metadata::installed(dir, tag)
         .map(|i| i.version)
         .filter(|v| version_cmp(v, latest) == CmpOrdering::Less);
-    let release = fetch_manifest(client, server, &game)?;
+    let release = fetch_manifest(client, server, &game, report)?;
     let files = game_files(&release.manifest.file)?;
     match &outdated {
         Some(v) => report.info(&format!(
@@ -360,7 +360,7 @@ fn status(
     ));
 
     read_launcher_version(client, server, report);
-    let game = match api_get::<GameConfig>(client, server, "/api/launcher/game/config") {
+    let game = match api_get::<GameConfig>(client, server, "/api/launcher/game/config", report) {
         Ok(game) => game,
         Err(e) => {
             report.info(&format!("Latest:    couldn't check: {e:#}"));
@@ -375,7 +375,7 @@ fn status(
         return Ok(());
     }
     report.info(&format!("Latest:    {latest}"));
-    let release = fetch_manifest(client, server, &game)?;
+    let release = fetch_manifest(client, server, &game, report)?;
     let files = game_files(&release.manifest.file)?;
     let old = old_list(client, server, &game, &files, dir, report)?;
     let plan = plan(&files, &old, dir);
