@@ -9,6 +9,7 @@ use std::path::{MAIN_SEPARATOR_STR, Path};
 use crate::core::api::FileEntry;
 use crate::core::download::tmp_path;
 use crate::core::metadata;
+use crate::platform::file_key;
 
 /// What's wrong with a list of the game's files: an entry of it, by its path in the list.
 #[derive(Debug)]
@@ -165,18 +166,6 @@ pub fn version_cmp(a: &str, b: &str) -> CmpOrdering {
         .unwrap_or(CmpOrdering::Equal)
 }
 
-/// What makes two paths on disk the same file. Windows ignores case,
-/// so there a file whose name only changed case is still the same file. Elsewhere the name is
-/// the manifest's spelling: such a file is downloaded under its new name and the old one deleted,
-/// so Wine never sees two names that differ only in case.
-fn file_key(path: &str) -> String {
-    if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
-    }
-}
-
 /// What an install or update does.
 pub struct Plan<'a> {
     pub download: Vec<&'a GameFile>,
@@ -187,7 +176,9 @@ pub struct Plan<'a> {
 }
 
 /// Compares the new file list with the old one: download files that are new,
-/// changed, missing or the wrong size; delete files that are gone.
+/// changed, missing or the wrong size; delete files that are gone. Where case matters in names, a
+/// file whose name only changed case is downloaded under its new name and the old one deleted, so
+/// Wine never sees two names that differ only in case.
 pub fn plan<'a>(files: &'a [GameFile], old: &[GameFile], dir: &Path) -> Plan<'a> {
     let old: HashMap<String, (String, u64)> = old
         .iter()

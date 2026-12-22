@@ -16,7 +16,6 @@ mod location;
 mod lock;
 mod metadata;
 mod plan;
-mod platform;
 mod report;
 mod server;
 #[cfg(test)]

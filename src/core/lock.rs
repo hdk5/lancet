@@ -1,11 +1,11 @@
 //! The lock that keeps two lancet processes off the same install.
 
-use std::fs::{File, OpenOptions};
-use std::io;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::core::error::{Error, FileAction, Result, file_error};
+use crate::platform::open_exclusive;
 
 /// The lock file, in the install folder. Its existence alone means nothing: only an open handle
 /// to it holds the lock.
@@ -40,44 +40,6 @@ pub fn hold(dir: &Path) -> Result<()> {
 pub fn release(dir: &Path) {
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
     held.retain(|(d, _)| d != dir);
-}
-
-/// Opens `path` with no sharing allowed, so no other process can open it while it's open.
-/// `None` if another process has it open.
-#[cfg(windows)]
-fn open_exclusive(path: &Path) -> io::Result<Option<File>> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(path)
-    {
-        Ok(file) => Ok(Some(file)),
-        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Opens `path` and locks it with an advisory lock, which other lancet processes respect.
-/// `None` if another process holds the lock.
-#[cfg(not(windows))]
-fn open_exclusive(path: &Path) -> io::Result<Option<File>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
-    }
 }
 
 #[cfg(test)]

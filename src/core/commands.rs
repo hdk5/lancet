@@ -17,9 +17,9 @@ use crate::core::metadata::{self, State};
 use crate::core::plan::{
     Damage, GameFile, Plan, damaged, download_size, game_files, plan, size_ok, version_cmp,
 };
-use crate::core::platform;
 use crate::core::report::{DownloadSize, Event, Report};
 use crate::core::server::{Server, ServerSource, choose_server};
+use crate::platform;
 
 /// What to do.
 pub enum Command {

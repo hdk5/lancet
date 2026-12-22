@@ -1,7 +1,7 @@
 //! The commit: moving downloaded files into place and deleting what's gone,
 //! with the read-only handling and the retries both need.
 
-use std::fs::{self, Metadata};
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::thread;
@@ -11,6 +11,7 @@ use crate::core::download::tmp_path;
 use crate::core::error::{FileAction, FileError, file_error};
 use crate::core::plan::GameFile;
 use crate::core::report::{Event, Report};
+use crate::platform::{clear_readonly, held_open};
 
 /// How long to keep retrying a rename or a delete that another program blocks.
 const RETRY_FOR: Duration = Duration::from_secs(10);
@@ -112,40 +113,12 @@ fn with_retries<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut wait = Duration::from_millis(50);
     loop {
         match op() {
-            Err(e) if blocked(&e) && started.elapsed() + wait < RETRY_FOR => {
+            Err(e) if held_open(&e) && started.elapsed() + wait < RETRY_FOR => {
                 thread::sleep(wait);
                 wait = (wait * 2).min(Duration::from_secs(1));
             }
             result => return result,
         }
-    }
-}
-
-/// Whether `e` means another program holds the file: on Windows, access denied, busy, or a
-/// sharing or lock violation. Elsewhere an open file doesn't stop a rename or delete, and these
-/// errors don't go away by waiting, so nothing counts.
-fn blocked(e: &io::Error) -> bool {
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    const ERROR_LOCK_VIOLATION: i32 = 33;
-    cfg!(windows)
-        && (matches!(
-            e.kind(),
-            ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
-        ) || matches!(
-            e.raw_os_error(),
-            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
-        ))
-}
-
-/// Clears the read-only attribute, which makes Windows refuse to delete or replace a file.
-/// Elsewhere it doesn't matter, so nothing is changed.
-fn clear_readonly(path: &Path, meta: &Metadata) {
-    let mut permissions = meta.permissions();
-    if cfg!(windows) && permissions.readonly() {
-        // On Windows this only clears the attribute (the lint is about Unix modes).
-        #[allow(clippy::permissions_set_readonly_false)]
-        permissions.set_readonly(false);
-        let _ = fs::set_permissions(path, permissions);
     }
 }
 

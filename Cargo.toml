@@ -19,7 +19,7 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # Linux system calls: free space, sessions.
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 # Release builds only: a smaller binary, at the cost of slower builds. lancet never catches

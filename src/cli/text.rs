@@ -191,12 +191,10 @@ pub fn event(event: &Event) -> (Kind, String) {
         }
 
         Event::Starting(command) => (Info, format!("Starting {}", command_line(command))),
-        #[cfg(windows)]
         Event::NeedsElevation => (
             Info,
             "It needs administrator rights: Windows will ask for them.".into(),
         ),
-        #[cfg(windows)]
         Event::StartedUnwatched { name } => (
             Info,
             format!("Started {name}, but Windows gave no way to watch it"),
@@ -301,13 +299,12 @@ pub fn error(e: &Error) -> String {
         ),
         Error::Start {
             program,
-            commandline,
+            needs_wine,
             error,
         } => {
-            let hint = if cfg!(windows) || *commandline {
-                ""
-            } else {
-                "; to start it through Wine or Proton, use --commandline"
+            let hint = match needs_wine {
+                true => "; to start it through Wine or Proton, use --commandline",
+                false => "",
             };
             format!(
                 "can't start {}{hint}: {}",
@@ -562,6 +559,22 @@ mod tests {
         let shown = command_line(&words.map(OsString::from));
         assert!(shown.starts_with("sh -c "), "quoted only when needed");
         assert_eq!(split_words(&shown).unwrap(), words);
+    }
+
+    #[test]
+    fn wine_hint() {
+        let start = |needs_wine| {
+            error(&Error::Start {
+                program: "Arknights.exe".into(),
+                needs_wine,
+                error: io::Error::other("no"),
+            })
+        };
+        assert_eq!(start(false), "can't start Arknights.exe: no");
+        assert_eq!(
+            start(true),
+            "can't start Arknights.exe; to start it through Wine or Proton, use --commandline: no"
+        );
     }
 
     #[test]

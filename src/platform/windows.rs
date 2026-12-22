@@ -1,16 +1,18 @@
 //! The Windows APIs lancet uses.
 
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ELEVATION_REQUIRED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
 };
 
 use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
@@ -19,7 +21,7 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
 use windows_sys::Win32::System::Console::{
-    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -33,6 +35,9 @@ use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+/// Whether the system runs Windows programs by itself, without Wine or Proton.
+pub const RUNS_WINDOWS_PROGRAMS: bool = true;
 
 /// The user's display language, such as `en-US` or `ja-JP`: the language of Windows' menus and
 /// messages, not the region format used for dates and numbers.
@@ -65,6 +70,51 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     // which the API allows.
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, null_mut(), null_mut()) };
     (ok != 0).then_some(free)
+}
+
+/// What makes two paths of files the same file: Windows ignores case.
+pub fn file_key(path: &str) -> String {
+    path.to_lowercase()
+}
+
+/// Opens `path` with no sharing allowed, so no other process can open it while it's open.
+/// `None` if another process has it open.
+pub fn open_exclusive(path: &Path) -> io::Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether renaming or deleting a file failed because another program holds it open, so it can
+/// work later: access denied, busy, or a sharing or lock violation.
+pub fn held_open(e: &io::Error) -> bool {
+    const SHARING: i32 = ERROR_SHARING_VIOLATION as i32;
+    const LOCK: i32 = ERROR_LOCK_VIOLATION as i32;
+    matches!(
+        e.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ResourceBusy
+    ) || matches!(e.raw_os_error(), Some(SHARING | LOCK))
+}
+
+/// Clears the read-only attribute of the file at `path`, which makes Windows refuse to delete or
+/// replace it.
+pub fn clear_readonly(path: &Path, meta: &Metadata) {
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        // On Windows this only clears the attribute (the lint is about Unix modes).
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
 }
 
 /// Makes `command` start without lancet's console or its input and output, so that closing the
@@ -193,9 +243,28 @@ fn command_line(args: &[OsString]) -> OsString {
     OsString::from_wide(&line)
 }
 
+/// Whether lancet is the only process using its console: then the window closes when lancet exits,
+/// as when lancet.exe is started by double-clicking it.
+pub fn console_is_own() -> bool {
+    let mut pids = [0u32; 2];
+    // SAFETY: the buffer and its length match; returns how many processes share the console.
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+}
+
+/// The paths by which [`running_exes`] may list what's in the folder `dir`.
+pub(super) fn exe_dirs(dir: PathBuf) -> Vec<PathBuf> {
+    vec![dir]
+}
+
+/// Whether `path` is inside `dir`, compared by whole path segments, ignoring case.
+pub(super) fn is_inside(path: &Path, dir: &Path) -> bool {
+    let key = |p: &Path| PathBuf::from(file_key(&p.to_string_lossy()));
+    key(path).starts_with(key(dir))
+}
+
 /// The process IDs and executables of running processes, as far as the current user may see
 /// them.
-pub fn running_exes() -> Vec<(u32, PathBuf)> {
+pub(super) fn running_exes() -> Vec<(u32, PathBuf)> {
     let mut exes = Vec::new();
     // SAFETY: plain calls with valid arguments; the entry's dwSize is set as the API requires, and
     // every handle opened here is closed here.

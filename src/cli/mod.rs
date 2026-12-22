@@ -4,7 +4,6 @@
 mod args;
 mod progress;
 mod text;
-mod window;
 
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
@@ -12,6 +11,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::core::{self, Error, FolderSource, Options, ServerSource};
+use crate::platform;
 use args::{Args, to_command};
 use progress::Console;
 
@@ -38,7 +38,7 @@ pub fn main() -> ExitCode {
         commandline: args.commandline,
         // Run from a shell, whose terminal stays open: like any program started there, the game
         // shares it. Otherwise lancet's window closes when it exits, as after a double-click.
-        foreground: io::stdin().is_terminal() && !window::is_own(),
+        foreground: io::stdin().is_terminal() && !platform::console_is_own(),
     };
     let Err(e) = core::run(to_command(args.command), &options, &console) else {
         return ExitCode::SUCCESS;
@@ -69,7 +69,7 @@ fn is_usage(e: &Error) -> bool {
 /// After an error, when lancet's window closes as it exits (started by double-clicking it or
 /// from a shortcut): keeps it open long enough to read the error.
 fn pause_if_own_console() {
-    if window::is_own() {
+    if platform::console_is_own() {
         let _ = write!(io::stderr(), "Press Enter to exit");
         let _ = io::stdin().read_line(&mut String::new());
     }

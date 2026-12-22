@@ -155,10 +155,8 @@ pub enum Event<'a> {
     /// The game is started with this program and these arguments.
     Starting(&'a [OsString]),
     /// The game needs administrator rights, so Windows is about to ask for them.
-    #[cfg(windows)]
     NeedsElevation,
     /// The game was started, but there's no way to tell how it goes on.
-    #[cfg(windows)]
     StartedUnwatched {
         name: &'a str,
     },

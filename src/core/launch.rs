@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use crate::core::error::{Error, FileAction, Result, file_error};
 use crate::core::metadata;
-use crate::core::platform;
 use crate::core::report::{Event, Report};
 use crate::core::server::Server;
+use crate::platform;
 
 /// How long to watch the game after starting it for an immediate failure.
 const LAUNCH_WAIT: Duration = Duration::from_secs(3);
@@ -70,7 +70,7 @@ fn launch(
     let (program, args) = argv.split_first().expect("at least the game's path");
     let cant_start = |error| Error::Start {
         program: program.clone(),
-        commandline: how.commandline.is_some(),
+        needs_wine: how.commandline.is_none() && !platform::RUNS_WINDOWS_PROGRAMS,
         error,
     };
     let mut command = std::process::Command::new(program);
@@ -79,7 +79,6 @@ fn launch(
     }
     let mut started = match command.args(args).current_dir(dir).spawn() {
         Ok(child) => Started::Child(child),
-        #[cfg(windows)]
         Err(e) if platform::requires_elevation(&e) => {
             report.event(Event::NeedsElevation);
             match platform::start_elevated(program, args, dir).map_err(cant_start)? {
@@ -118,7 +117,6 @@ fn launch(
 enum Started {
     Child(std::process::Child),
     /// Started through the shell, for administrator rights.
-    #[cfg(windows)]
     Elevated(platform::Process),
 }
 
@@ -127,7 +125,6 @@ impl Started {
     fn exit(&mut self) -> io::Result<Option<ExitStatus>> {
         match self {
             Started::Child(child) => child.try_wait(),
-            #[cfg(windows)]
             Started::Elevated(process) => process.try_wait(),
         }
     }
@@ -220,29 +217,7 @@ pub fn split_words(s: &str) -> Result<Vec<String>, CommandlineError> {
 /// so lancet.exe may sit in the install folder. The official launcher kills such
 /// programs; lancet leaves that to the user.
 pub fn game_running(dir: &Path) -> bool {
-    let Ok(dir) = std::path::absolute(dir) else {
-        return false;
-    };
-    // On Linux, processes' executables are listed with links resolved, so the folder counts by
-    // its resolved path too.
-    let resolved = (!cfg!(windows))
-        .then(|| std::fs::canonicalize(&dir).ok())
-        .flatten();
-    let dirs: Vec<PathBuf> = std::iter::once(dir).chain(resolved).collect();
-    let me = std::process::id();
-    platform::running_exes()
-        .iter()
-        .any(|(pid, exe)| *pid != me && dirs.iter().any(|dir| is_inside(exe, dir)))
-}
-
-/// Whether `path` is inside `dir`, compared by whole path segments, ignoring case on Windows.
-fn is_inside(path: &Path, dir: &Path) -> bool {
-    if cfg!(windows) {
-        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
-        lower(path).starts_with(lower(dir))
-    } else {
-        path.starts_with(dir)
-    }
+    platform::running_in(dir)
 }
 
 #[cfg(test)]
@@ -311,7 +286,7 @@ mod tests {
             matches!(
                 err,
                 Error::Start {
-                    commandline: false,
+                    needs_wine: false,
                     ..
                 }
             ),
@@ -353,7 +328,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(windows, target_os = "linux"))]
     fn launching_in_the_foreground() {
         let dir = test_target("foreground").parent().unwrap().to_path_buf();
         // A stand-in for the game: a copy of cmd.exe on Windows, of sh elsewhere.
@@ -413,7 +387,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(windows, target_os = "linux"))]
     fn running_game_detected() {
         // This process doesn't count, though its exe is in this folder.
         let me = std::env::current_exe().unwrap();
@@ -436,20 +409,6 @@ mod tests {
         );
         assert!(!sibling_found);
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn inside_a_folder() {
-        let base = std::env::temp_dir();
-        let dir = base.join("Games").join("Arknights_EN");
-        assert!(is_inside(&dir.join("Arknights.exe"), &dir));
-        assert!(is_inside(&dir.join("a").join("b.exe"), &dir));
-        assert!(!is_inside(
-            &base.join("Games").join("Arknights_ENx").join("a.exe"),
-            &dir
-        ));
-        let other_case = base.join("games").join("ARKNIGHTS_EN").join("a.exe");
-        assert_eq!(is_inside(&other_case, &dir), cfg!(windows));
     }
 
     #[test]
