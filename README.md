@@ -8,7 +8,7 @@ lancet is an unofficial tool, not made or endorsed by Yostar or Hypergryph.
 
 Download from the [Releases page](https://github.com/hdk5/lancet/releases/latest):
 
-- **Windows:** `lancet-windows-x86_64.exe`. It's a single file with nothing to install.
+- **Windows:** `lancet-windows-x86_64.exe`. It's a single file with nothing to install. It isn't signed at the moment, so Windows may say "Windows protected your PC" the first time you run it: choose "More info", then "Run anyway".
 - **Linux:** `lancet-linux-x86_64`. It's a single static executable that runs on any distribution. Set its executable flag after downloading:
   ```sh
   chmod +x lancet-linux-x86_64
@@ -22,18 +22,30 @@ The examples below call it `lancet.exe` on Windows and `lancet` on Linux: rename
 
 ## Quick start
 
-Put `lancet.exe` in the folder where you want the game, for example `D:\Games`, and double-click it.
+**On Windows,** put `lancet.exe` in the folder where you want the game, for example `D:\Games`, and double-click it.
+
+**On Linux,** the game needs Wine or Proton, so you start lancet through a small script that sets it up. The easy way:
+
+1. Install [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher).
+2. Put the download, renamed to `lancet`, and [arknights-ge-proton.sh](examples/linux/arknights-ge-proton.sh) in the folder where you want the game, and make both executable with `chmod +x`.
+3. Run `./arknights-ge-proton.sh` in a terminal.
+
+Plain `./lancet` installs the game too, but usually can't start it. [Linux](#linux) has more about this and the other ways to run the game.
+
+What happens then:
 
 - **The first time,** it installs the game into a new folder next to it, `D:\Games\Arknights_EN` (or `_JP`, `_KR`), and starts it. It shows what it's about to download, then goes ahead without asking.
 - **After that,** it updates the game if a new version is out, then starts it.
 
 The console window closes when the game starts. If something goes wrong, it stays open to show the error.
 
+On Windows, expect a prompt for administrator rights each time the game starts. The game itself asks for them, and doesn't start if you decline. lancet runs without them.
+
 Run from a terminal instead, lancet stays until the game exits, like any program started there: the game's output (or Wine's) shows in the terminal, and if the game exits with an error, lancet says so.
 
 Stopped halfway, by closing the window, pressing Ctrl+C or losing the connection? Run it again: it picks up where it left off.
 
-lancet downloads the game client itself, about 3.6 GB for EN. On first start the game downloads most of its data on its own, about 22 GB for EN, as it does with the official launcher.
+lancet downloads the game client itself, about 3.6 GB for EN. On first start the game downloads most of its data on its own, about 22 GB for EN, as it does with the official launcher. Leave room for both, about 26 GB: lancet checks the free space only for its own download.
 
 ## Which server and which folder
 
@@ -110,6 +122,8 @@ Because the quotes are added for you, don't put `%command%` in double quotes you
 
 Then the line is split into words at spaces, and quotes keep spaces inside one. There's no shell: `$VAR` isn't expanded and `VAR=value` doesn't set anything, so use `env` to set variables. Backslashes are plain characters, so Windows paths need no escaping.
 
+In a `.bat` file, double the percent signs, as in `--commandline "wrapper %%command%%"`. Windows takes `%command%` there for a variable of its own and removes it, so lancet would start the game without the wrapper.
+
 ## Linux
 
 The game is a Windows program, so it needs Wine or Proton. lancet doesn't pick one for you: you pass it with `--commandline`. Without it, lancet runs the `.exe` directly, which works only if your system is set up to open `.exe` files with Wine.
@@ -158,7 +172,7 @@ Common cases:
 
 - **The game is running; close it to update.** lancet never closes the game for you.
 - **Another lancet is already working on this folder.** Wait for it to finish.
-- **Not enough free space.** lancet checks before it downloads anything.
+- **Not enough free space.** lancet checks before it downloads anything, but only for its own download, not for what the game downloads later.
 - **The folder holds another server's install.** lancet never switches servers or folders by itself: pass the right `--server` or `--path`.
 
 Network errors are retried. If one still fails, run lancet again: finished files aren't downloaded twice.
