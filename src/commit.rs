@@ -69,7 +69,7 @@ pub fn delete_files(
         }
         let total = deleted.iter().map(|(_, size)| size).sum();
         report.info(&format!(
-            "Deleted {} files ({})",
+            "Deleted files: {} ({})",
             deleted.len(),
             bytes(total)
         ));

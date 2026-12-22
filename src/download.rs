@@ -106,7 +106,7 @@ fn download_rounds(
             break;
         }
         report.warning(&format!(
-            "{} files failed; retrying (round {round} of {EXTRA_ROUNDS})",
+            "Retrying failed downloads: {} (round {round} of {EXTRA_ROUNDS})",
             failed.len()
         ));
         let pending: Vec<&GameFile> = failed.into_iter().map(|(f, _)| f).collect();
@@ -119,7 +119,7 @@ fn download_rounds(
             .map(|(f, e)| format!("  {}: {e:#}", f.path))
             .collect();
         bail!(
-            "{} files couldn't be downloaded; run lancet again to retry:\n{}",
+            "failed downloads: {}; run lancet again to retry:\n{}",
             failed.len(),
             list.join("\n")
         );
@@ -338,7 +338,10 @@ fn download_once(
         if size > file.size {
             delete_tmp()?;
         }
-        bail!("got {size} bytes from {url}, expected {}", file.size);
+        bail!(
+            "size mismatch for {url}: expected {}, got {size}",
+            file.size
+        );
     }
     let crc = digest.sum64();
     if crc != file.hash {

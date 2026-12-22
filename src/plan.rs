@@ -204,8 +204,7 @@ pub fn damaged(dir: &Path) -> Option<String> {
         .iter()
         .filter(|f| !fs::metadata(dir.join(&f.path)).is_ok_and(|m| m.len() == f.size))
         .count();
-    let files_are = if bad == 1 { "file is" } else { "files are" };
-    (bad > 0).then(|| format!("{bad} {files_are} missing or the wrong size"))
+    (bad > 0).then(|| format!("missing or wrong-size files: {bad}"))
 }
 
 #[cfg(test)]
@@ -234,10 +233,7 @@ mod tests {
             },
         ];
         metadata::write_manifest(&dir, "Arknights_EN", &test_game(), &entries).unwrap();
-        assert_eq!(
-            damaged(&dir).unwrap(),
-            "1 file is missing or the wrong size"
-        );
+        assert_eq!(damaged(&dir).unwrap(), "missing or wrong-size files: 1");
         fs::create_dir(dir.join("a")).unwrap();
         fs::write(dir.join("a/x.dll"), "ab").unwrap();
         assert!(damaged(&dir).is_some(), "wrong size");

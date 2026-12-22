@@ -108,7 +108,7 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
                 _ => Some("the install is incomplete".into()),
             };
             if let Some(problem) = problem {
-                bail!("{problem}; run `lancet launch` without --offline to repair it");
+                bail!("{problem}; run `lancet launch` without --offline to repair the install");
             }
             launch_installed(&dir, tag, commandline, report)
         }
@@ -141,7 +141,7 @@ fn install_or_update(
         Err(e) if launching && installed.is_some() => {
             report.warning(&format!("Couldn't check for updates: {e:#}"));
             if let Some(problem) = damaged(dir) {
-                bail!("{problem}, and they can't be repaired without the server");
+                bail!("{problem}; can't repair the install without the server");
             }
             return Ok(());
         }
@@ -157,7 +157,7 @@ fn install_or_update(
             }
             match damaged(dir) {
                 None => return Ok(()),
-                Some(problem) => report.info(&format!("{problem}; repairing")),
+                Some(problem) => report.info(&format!("Repairing the install ({problem})")),
             }
         }
         // An interrupted update resumes here too: its config still has the old version.
@@ -230,13 +230,13 @@ fn check_download(
     if !likely.is_empty() {
         let free_text = free.map_or(String::new(), |n| format!(", free space: {}", bytes(n)));
         report.info(&format!(
-            "Download: {} ({} of {total} files){free_text}",
+            "Download: {} (files: {} of {total}){free_text}",
             bytes(size),
             likely.len()
         ));
     }
     if delete > 0 {
-        report.info(&format!("Delete:   {delete} files"));
+        report.info(&format!("Files to delete: {delete}"));
     }
     check_space(size, free)
 }
@@ -314,10 +314,13 @@ fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report)
     let files = game_files(&release.manifest.file)?;
     match &outdated {
         Some(v) => report.info(&format!(
-            "Updating {tag} {v} to {latest}, checking all {} files",
+            "Updating {tag} {v} to {latest}, checking all files ({})",
             files.len()
         )),
-        None => report.info(&format!("Checking {} files of {tag} {latest}", files.len())),
+        None => report.info(&format!(
+            "Checking all files of {tag} {latest} ({})",
+            files.len()
+        )),
     }
     let old = old_list(client, server, &game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
@@ -330,7 +333,7 @@ fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report)
         None => "repaired",
     };
     report.info(&format!(
-        "Checked {} files, {done} {downloaded}",
+        "Files checked: {}, {done}: {downloaded}",
         files.len()
     ));
     Ok(())
@@ -381,9 +384,10 @@ fn status(
     let plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
     report.info(&format!(
-        "Download:  {} ({} files)",
+        "Download:  {} (files: {} of {})",
         bytes(download_size(dir, &likely)),
-        likely.len()
+        likely.len(),
+        files.len()
     ));
     Ok(())
 }
