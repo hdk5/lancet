@@ -43,9 +43,9 @@ jobs:
           shared-key: windows
           save-if: false
       - name: Test
-        run: cargo test
+        run: cargo test --locked
       - name: Build
-        run: cargo build --release
+        run: cargo build --locked --release
       - name: Name it
         shell: bash
         run: cp target/release/lancet.exe lancet-windows-x86_64.exe
@@ -72,9 +72,9 @@ jobs:
           shared-key: linux
           save-if: false
       - name: Test
-        run: cargo test --target x86_64-unknown-linux-musl
+        run: cargo test --locked --target x86_64-unknown-linux-musl
       - name: Build
-        run: cargo build --release --target x86_64-unknown-linux-musl
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
       - name: Check that it's static
         run: .github/check-static.sh target/x86_64-unknown-linux-musl/release/lancet
       - name: Name it
