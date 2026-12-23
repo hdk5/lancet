@@ -1,6 +1,8 @@
 //! All of lancet's wording, apart from the command line's help in `args`.
 //!
-//! A count goes after a label ("Deleted files: 1"), so it reads right for any number.
+//! No message is put together by the rules of English grammar. A count goes after a label
+//! ("Deleted files: 1"), so it reads right for any number, and what's filled in is a value or a
+//! label of its own, never a verb or an article: a message that varies more is written out whole.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -83,7 +85,7 @@ pub fn event(event: &Event) -> (Kind, String) {
         } => {
             let error = match error {
                 FeedError::Request(e) => with_sources(e),
-                FeedError::NoVersion => "no version in it".into(),
+                FeedError::NoVersion => "no version found".into(),
             };
             let text =
                 format!("Couldn't read {url}, so sending launcher version {fallback}: {error}");
@@ -154,11 +156,11 @@ pub fn event(event: &Event) -> (Kind, String) {
             downloaded,
             updated,
         } => {
-            let done = if *updated { "downloaded" } else { "repaired" };
-            (
-                Info,
-                format!("Files checked: {files}, {done}: {downloaded}"),
-            )
+            let text = match updated {
+                true => format!("Files checked: {files}, downloaded: {downloaded}"),
+                false => format!("Files checked: {files}, repaired: {downloaded}"),
+            };
+            (Info, text)
         }
 
         Event::AlreadyInPlace { path } => (Detail, format!("{path}: already in place")),
@@ -215,12 +217,12 @@ pub fn error(e: &Error) -> String {
         Error::Request(e) => request_error(e),
         Error::NotHttps { address, url } => {
             let what = match address {
-                Address::Cdn => "the CDN",
-                Address::BackupCdn => "the backup CDN",
-                Address::FileList => "the file list",
+                Address::Cdn => "CDN",
+                Address::BackupCdn => "backup CDN",
+                Address::FileList => "file list",
             };
             format!(
-                "the server gave {what} as {url}, which isn't HTTPS; lancet only downloads over HTTPS"
+                "the server gave an address that isn't HTTPS: {url} ({what}); lancet only downloads over HTTPS"
             )
         }
         Error::NoFileList { version } => format!("the server has no file list for {version}"),
@@ -302,15 +304,13 @@ pub fn error(e: &Error) -> String {
             needs_wine,
             error,
         } => {
-            let hint = match needs_wine {
-                true => "; to start it through Wine or Proton, use --commandline",
-                false => "",
-            };
-            format!(
-                "can't start {}{hint}: {}",
-                program.to_string_lossy(),
-                with_sources(error)
-            )
+            let (program, error) = (program.to_string_lossy(), with_sources(error));
+            match needs_wine {
+                true => format!(
+                    "can't start {program}; to start it through Wine or Proton, use --commandline: {error}"
+                ),
+                false => format!("can't start {program}: {error}"),
+            }
         }
         Error::Watch { name, error } => {
             format!("can't tell whether {name} runs: {}", with_sources(error))
@@ -319,10 +319,10 @@ pub fn error(e: &Error) -> String {
             name,
             status,
             at_once,
-        } => {
-            let at_once = if *at_once { " right away" } else { "" };
-            format!("{name} exited{at_once} with {status}")
-        }
+        } => match at_once {
+            true => format!("{name} exited right away with {status}"),
+            false => format!("{name} exited with {status}"),
+        },
     }
 }
 
@@ -396,12 +396,8 @@ fn damage_text(damage: Damage) -> String {
 /// `tag` is the game tag in the folder's metadata; one lancet doesn't know is named as it is.
 fn wrong_server(dir: &Path, tag: &str, server: Server, source: &ServerSource) -> String {
     let found = Server::from_tag(tag).map_or(tag, |s| s.name());
-    let article = match found.starts_with(['A', 'E', 'I', 'O', 'U']) {
-        true => "an",
-        false => "a",
-    };
     format!(
-        "{} holds {article} {found} install, but the server is {} ({})",
+        "{} holds another server's install ({found}), but the server is {} ({})",
         dir.display(),
         server.name(),
         server_source(source)
@@ -409,19 +405,15 @@ fn wrong_server(dir: &Path, tag: &str, server: Server, source: &ServerSource) ->
 }
 
 fn file_error(e: &FileError) -> String {
-    let action = match e.action {
-        FileAction::Resolve => "resolve",
-        FileAction::Create => "create",
-        FileAction::Read => "read",
-        FileAction::Write => "write",
-        FileAction::Delete => "delete",
-        FileAction::Replace => "replace",
-    };
-    format!(
-        "can't {action} {}: {}",
-        e.path.display(),
-        with_sources(&e.error)
-    )
+    let (path, error) = (e.path.display(), with_sources(&e.error));
+    match e.action {
+        FileAction::Resolve => format!("can't resolve {path}: {error}"),
+        FileAction::Create => format!("can't create {path}: {error}"),
+        FileAction::Read => format!("can't read {path}: {error}"),
+        FileAction::Write => format!("can't write {path}: {error}"),
+        FileAction::Delete => format!("can't delete {path}: {error}"),
+        FileAction::Replace => format!("can't replace {path}: {error}"),
+    }
 }
 
 fn request_error(e: &RequestError) -> String {
@@ -482,14 +474,14 @@ fn file_list_error(e: &FileListError) -> String {
         EntryProblem::Path(problem) => problem,
     };
     let problem = match problem {
-        PathProblem::Empty => "is empty",
-        PathProblem::DotSegment => "has a . or .. segment",
-        PathProblem::ForbiddenCharacter => "has a character Windows doesn't allow in names",
-        PathProblem::LongSegment => "has a segment longer than 255 characters",
-        PathProblem::TrailingDotOrSpace => "has a segment that ends in a dot or a space",
-        PathProblem::DeviceName => "uses a reserved device name",
+        PathProblem::Empty => "empty path",
+        PathProblem::DotSegment => ". or .. segment",
+        PathProblem::ForbiddenCharacter => "character Windows doesn't allow in names",
+        PathProblem::LongSegment => "segment longer than 255 characters",
+        PathProblem::TrailingDotOrSpace => "segment ending in a dot or a space",
+        PathProblem::DeviceName => "reserved device name",
     };
-    format!("bad path in the file list: {path:?} {problem}")
+    format!("bad path in the file list: {path:?} ({problem})")
 }
 
 /// An error from the system or a library, in its own words, with those of the errors behind it.
@@ -638,11 +630,10 @@ mod tests {
         };
         assert_eq!(
             text("Arknights_JP"),
-            "x holds a JP install, but the server is KR (from --server)"
+            "x holds another server's install (JP), but the server is KR (from --server)"
         );
-        assert!(text("Arknights_EN").starts_with("x holds an EN install"));
         // An unknown tag is named as it is.
-        assert!(text("Arknights_CN").starts_with("x holds an Arknights_CN install"));
+        assert!(text("Arknights_CN").contains("install (Arknights_CN), but"));
     }
 
     #[test]
@@ -693,17 +684,30 @@ mod tests {
         let device = || EntryProblem::Path(PathProblem::DeviceName);
         assert_eq!(
             list(FileList::Latest, device()),
-            "bad path in the file list: \"/a/CON\" uses a reserved device name"
+            "bad path in the file list: \"/a/CON\" (reserved device name)"
         );
         assert_eq!(
             list(FileList::Local("x".into()), device()),
             "manifest.json in x is invalid: \
-             bad path in the file list: \"/a/CON\" uses a reserved device name"
+             bad path in the file list: \"/a/CON\" (reserved device name)"
         );
         let hash = EntryProblem::Hash("z".parse::<u64>().unwrap_err());
         assert_eq!(
             list(FileList::Version("1".into()), hash),
             "the file list of 1 is invalid: bad hash for \"/a/CON\": invalid digit found in string"
+        );
+    }
+
+    #[test]
+    fn addresses_without_https() {
+        let e = Error::NotHttps {
+            address: Address::BackupCdn,
+            url: "http://c".into(),
+        };
+        assert_eq!(
+            error(&e),
+            "the server gave an address that isn't HTTPS: http://c (backup CDN); \
+             lancet only downloads over HTTPS"
         );
     }
 
