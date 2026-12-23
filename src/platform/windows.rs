@@ -251,11 +251,6 @@ pub fn console_is_own() -> bool {
     unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
 }
 
-/// The paths by which [`running_exes`] may list the program at `exe`.
-pub(super) fn exe_paths(exe: PathBuf) -> Vec<PathBuf> {
-    vec![exe]
-}
-
 /// The process IDs and executables of running processes, as far as the current user may see
 /// them.
 pub(super) fn running_exes() -> Vec<(u32, PathBuf)> {

@@ -213,6 +213,7 @@ mod tests {
     use super::*;
 
     use std::fs;
+    use std::process::Command;
 
     use crate::core::test_util::{Recorder, copy_program, start_stand_in, test_target};
 
@@ -356,18 +357,39 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Makes `link` a link to the folder `dir`: a junction on Windows, which needs no special
+    /// rights there.
+    fn link_folder(dir: &Path, link: &Path) {
+        let mut command = if cfg!(windows) {
+            let mut mklink = Command::new("cmd");
+            mklink.args(["/c", "mklink", "/J"]).args([link, dir]);
+            mklink
+        } else {
+            let mut ln = Command::new("ln");
+            ln.arg("-s").args([dir, link]);
+            ln
+        };
+        assert!(command.output().unwrap().status.success());
+    }
+
     #[test]
     fn running_game_detected() {
         let dir = test_target("running").parent().unwrap().to_path_buf();
-        let mut game = start_stand_in(&dir.join("Game.exe"));
+        let game_dir = dir.join("game");
+        fs::create_dir(&game_dir).unwrap();
+        let link = dir.join("link");
+        link_folder(&game_dir, &link);
+        let mut game = start_stand_in(&game_dir.join("Game.exe"));
         // With or without `.exe` in its name, but not another program or another folder.
-        let names = ["Game", "Game.exe", "Other"].map(|exe| game_running(&dir, exe));
-        let other_case = game_running(&dir, "GAME.exe");
-        let elsewhere = game_running(&dir.join("sub"), "Game");
+        let names = ["Game", "Game.exe", "Other"].map(|exe| game_running(&game_dir, exe));
+        let other_case = game_running(&game_dir, "GAME.exe");
+        let linked = game_running(&link, "Game");
+        let elsewhere = game_running(&dir, "Game");
         game.kill().unwrap();
         game.wait().unwrap();
         assert_eq!(names, [true, true, false]);
         assert_eq!(other_case, cfg!(windows));
+        assert!(linked, "through a link to its folder");
         assert!(!elsewhere);
         fs::remove_dir_all(&dir).unwrap();
     }

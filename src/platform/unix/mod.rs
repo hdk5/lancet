@@ -112,13 +112,6 @@ pub fn console_is_own() -> bool {
     io::stdin().is_terminal() && getsid(None).is_ok_and(|sid| sid == getpid())
 }
 
-/// The paths by which [`running_exes`] may list the program at `exe`: executables are listed with
-/// links resolved, so its resolved path counts too.
-pub(super) fn exe_paths(exe: PathBuf) -> Vec<PathBuf> {
-    let resolved = fs::canonicalize(&exe).ok();
-    std::iter::once(exe).chain(resolved).collect()
-}
-
 /// The process IDs and executables of running processes, as far as the current user may see
 /// them. A program run through Wine or Proton shows up as Wine's own executable, so the Unix path
 /// of the Windows program it runs is listed for it too.
@@ -162,6 +155,8 @@ mod tests {
     use super::*;
 
     use std::os::unix::fs::symlink;
+
+    use crate::platform::is_running;
 
     #[test]
     fn posix_locale_order() {
@@ -243,17 +238,19 @@ mod tests {
         assert_eq!(run("/usr/bin/sleep"), None);
         assert_eq!(run("Q:\\x.exe"), None);
         // A running process that looks like Wine's: a shell waiting for input that never comes.
+        let exe = prefix.join("drive_c/game.exe");
+        fs::write(&exe, "").unwrap();
         let mut game = Command::new("sh")
-            .arg0("Z:\\opt\\game.exe")
+            .arg0("C:\\game.exe")
             .args(["-c", "read -r _"])
             .env("WINEPREFIX", &prefix)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        let exes = running_exes();
+        let running = is_running(&exe);
         game.kill().unwrap();
         game.wait().unwrap();
-        assert!(exes.contains(&(game.id(), "/opt/game.exe".into())));
+        assert!(running);
         // Without WINEPREFIX, ~/.wine.
         fs::rename(&prefix, dir.join(".wine")).unwrap();
         let home = |name: &str| (name == "HOME").then(|| dir.clone().into());

@@ -3,7 +3,8 @@
 //!
 //! What's here answers a question or does a job. It knows nothing of `core` or `cli`.
 
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 
 #[cfg(unix)]
 mod unix;
@@ -20,14 +21,12 @@ pub use os::{
     held_open, open_exclusive, requires_elevation, start_elevated, user_locale,
 };
 
-/// Whether the program at `exe` is running.
+/// Whether the program at `exe` is running. Both paths are compared with links resolved, since a
+/// system may list a program by another path than the one it was started by.
 pub fn is_running(exe: &Path) -> bool {
-    let Ok(exe) = std::path::absolute(exe) else {
-        return false;
-    };
-    let key = |path: &Path| PathBuf::from(file_key(&path.to_string_lossy()));
-    let wanted: Vec<_> = os::exe_paths(exe).iter().map(|path| key(path)).collect();
+    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let exe = resolve(exe);
     os::running_exes()
         .iter()
-        .any(|(_, running)| wanted.contains(&key(running)))
+        .any(|(_, running)| resolve(running) == exe)
 }
