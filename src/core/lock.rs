@@ -1,8 +1,7 @@
 //! The lock that keeps two lancet processes off the same install.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::path::Path;
 
 use crate::core::error::{Error, FileAction, Result, file_error};
 use crate::platform::open_exclusive;
@@ -11,35 +10,41 @@ use crate::platform::open_exclusive;
 /// to it holds the lock.
 pub const LOCK_FILE: &str = ".lancet-lock";
 
-/// The locks this process holds, kept open until it exits.
-static HELD: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
-
-/// Takes the lock on the install in `dir`, which must exist, unless this process holds it
-/// already. Fails if another process holds it.
-pub fn hold(dir: &Path) -> Result<()> {
-    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    if held.iter().any(|(d, _)| d == dir) {
-        return Ok(());
-    }
-    let path = dir.join(LOCK_FILE);
-    let file = match open_exclusive(&path) {
-        Ok(Some(file)) => file,
-        Ok(None) => {
-            return Err(Error::Locked {
-                dir: dir.to_path_buf(),
-            });
-        }
-        Err(e) => return Err(file_error(FileAction::Create, &path)(e).into()),
-    };
-    held.push((dir.to_path_buf(), file));
-    Ok(())
+/// The lock on the install in a folder. Not held until [`hold`](Self::hold), since a new install's
+/// folder has to be created first; then held until this is dropped.
+pub struct InstallLock<'a> {
+    dir: &'a Path,
+    file: Option<File>,
 }
 
-/// Gives up the lock on `dir`, so a test can delete the folder.
-#[cfg(test)]
-pub fn release(dir: &Path) {
-    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    held.retain(|(d, _)| d != dir);
+impl<'a> InstallLock<'a> {
+    /// The lock on the install in `dir`, not held yet.
+    pub fn new(dir: &'a Path) -> Self {
+        Self { dir, file: None }
+    }
+
+    /// The install folder.
+    pub fn dir(&self) -> &'a Path {
+        self.dir
+    }
+
+    /// Takes the lock, unless this holds it already. The folder must exist. Fails if another
+    /// lancet holds the lock.
+    pub fn hold(&mut self) -> Result<()> {
+        if self.file.is_some() {
+            return Ok(());
+        }
+        let path = self.dir.join(LOCK_FILE);
+        match open_exclusive(&path).map_err(file_error(FileAction::Create, &path))? {
+            Some(file) => self.file = Some(file),
+            None => {
+                return Err(Error::Locked {
+                    dir: self.dir.to_path_buf(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -56,22 +61,25 @@ mod tests {
         let dir = test_target("lock").parent().unwrap().to_path_buf();
         // A leftover lock file doesn't count.
         std::fs::write(dir.join(LOCK_FILE), "").unwrap();
-        hold(&dir).unwrap();
-        // Taking it again in the same process is fine.
-        hold(&dir).unwrap();
-        // Another holder (here another handle, as another process would have) is refused.
-        assert!(open_exclusive(&dir.join(LOCK_FILE)).unwrap().is_none());
+        let mut lock = InstallLock::new(&dir);
+        lock.hold().unwrap();
+        // Taking it again is fine.
+        lock.hold().unwrap();
+        // Another holder is refused, in this process as in another one.
+        let mut second = InstallLock::new(&dir);
+        assert!(matches!(second.hold(), Err(Error::Locked { dir: d }) if d == dir));
         let other = test_target("lock-other").parent().unwrap().to_path_buf();
-        assert!(open_exclusive(&other.join(LOCK_FILE)).unwrap().is_some());
+        InstallLock::new(&other).hold().unwrap();
         std::fs::remove_dir_all(&other).unwrap();
         // Once given up, another holder may take it. On Linux not always at once: a program that
         // another test is just starting has a copy of every open file until it runs.
-        release(&dir);
+        drop(lock);
         let given_up = Instant::now();
-        while open_exclusive(&dir.join(LOCK_FILE)).unwrap().is_none() {
+        while second.hold().is_err() {
             assert!(given_up.elapsed().as_secs() < 5, "still locked");
             thread::sleep(Duration::from_millis(10));
         }
+        drop(second);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

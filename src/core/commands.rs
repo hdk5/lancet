@@ -9,7 +9,7 @@ use crate::core::download::download_all;
 use crate::core::error::{Error, FileAction, FileList, Result, file_error};
 use crate::core::launch::{Launch, check_commandline, game_running, launch};
 use crate::core::location::{Folder, ServerSource, check_folder, choose_server, install_folder};
-use crate::core::lock;
+use crate::core::lock::InstallLock;
 use crate::core::metadata::{self, Installed, State};
 use crate::core::plan::{
     Damage, GameFile, Plan, damaged, download_size, game_files, plan, size_ok,
@@ -97,19 +97,22 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
         target: &target,
         new_folder: !dir.exists(),
     });
-    // Commands that may write lock the install first. A new install's
-    // folder is locked once it's created.
+    // Commands that may write lock the install first. A new install's folder is locked once it's
+    // created. The lock is held until this returns, so also while a game in the foreground runs.
+    let mut lock = InstallLock::new(dir);
     let writes = !matches!(command, Command::Launch { offline: true });
     if writes && found {
-        lock::hold(dir)?;
+        lock.hold()?;
     }
     // Makes the first request, so only after the event above: a slow one doesn't leave the window
     // empty. An offline launch never gets here.
     let connect = || Api::connect(server, report);
+    let mut install =
+        |launching| install_or_update(&connect(), folder, &mut lock, launching, report);
     match command {
-        Command::Play => start(&install_or_update(&connect(), folder, true, report)?),
-        Command::Install => install_or_update(&connect(), folder, false, report).map(drop),
-        Command::Update if found => install_or_update(&connect(), folder, false, report).map(drop),
+        Command::Play => start(&install(true)?),
+        Command::Install => install(false).map(drop),
+        Command::Update if found => install(false).map(drop),
         Command::Launch { offline: true } if found => {
             let damage = match folder.installed() {
                 Some(installed) => match damaged(dir) {
@@ -120,10 +123,8 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
             };
             Err(Error::DamagedOffline(damage))
         }
-        Command::Launch { offline: false } if found => {
-            start(&install_or_update(&connect(), folder, true, report)?)
-        }
-        Command::Verify if found => verify(&connect(), folder, report),
+        Command::Launch { offline: false } if found => start(&install(true)?),
+        Command::Verify if found => verify(&connect(), folder, &mut lock, report),
         Command::Update | Command::Launch { .. } | Command::Verify => Err(Error::NotInstalled {
             server,
             dir: dir.clone(),
@@ -138,6 +139,7 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
 fn install_or_update(
     api: &Api,
     folder: &Folder,
+    lock: &mut InstallLock,
     launching: bool,
     report: &dyn Report,
 ) -> Result<Installed> {
@@ -185,14 +187,21 @@ fn install_or_update(
             version: latest,
         }),
     }
-    update(api, &game, dir, full, report)?;
+    update(api, &game, lock, full, report)?;
     Ok(Installed::from(&game))
 }
 
-/// Installs the latest version into `dir`, or updates the install there.
+/// Installs the latest version into the folder of `lock`, or updates the install there.
 /// With `full`, for an incomplete install, every file is planned for download as `verify` does;
 /// the skip rule keeps the ones already correct.
-fn update(api: &Api, game: &GameConfig, dir: &Path, full: bool, report: &dyn Report) -> Result<()> {
+fn update(
+    api: &Api,
+    game: &GameConfig,
+    lock: &mut InstallLock,
+    full: bool,
+    report: &dyn Report,
+) -> Result<()> {
+    let dir = lock.dir();
     let release = api.release(game)?;
     let files = latest_files(&release)?;
     let old = old_list(api, game, &files, dir, report)?;
@@ -202,7 +211,7 @@ fn update(api: &Api, game: &GameConfig, dir: &Path, full: bool, report: &dyn Rep
         plan.download = files.iter().collect();
     }
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
-    apply(api, game, &release, &plan, dir, report)?;
+    apply(api, game, &release, &plan, lock, report)?;
     report.event(Event::Done);
     Ok(())
 }
@@ -320,7 +329,7 @@ fn check_space(size: u64, free: Option<u64>) -> Result<()> {
 /// `lancet verify`: plans every file of the latest version for download. The skip
 /// rule hashes each one and only downloads those that are missing or damaged. An outdated
 /// install is updated on the way, as `update` would, and says so.
-fn verify(api: &Api, folder: &Folder, report: &dyn Report) -> Result<()> {
+fn verify(api: &Api, folder: &Folder, lock: &mut InstallLock, report: &dyn Report) -> Result<()> {
     let (server, dir) = (api.server, &folder.dir);
     let game = api.game_config()?;
     let latest = &game.game_latest_version;
@@ -340,7 +349,7 @@ fn verify(api: &Api, folder: &Folder, report: &dyn Report) -> Result<()> {
     let likely = likely_downloads(&plan, &old, dir);
     plan.download = files.iter().collect();
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
-    let downloaded = apply(api, &game, &release, &plan, dir, report)?;
+    let downloaded = apply(api, &game, &release, &plan, lock, report)?;
     report.event(Event::Verified {
         files: files.len(),
         downloaded,
@@ -391,19 +400,21 @@ impl Latest<'_> {
     }
 }
 
-/// Carries out a plan: downloads, then replaces and deletes files and writes the metadata files.
+/// Carries out a plan in the folder of `lock`, taking the lock if it isn't held yet: downloads,
+/// then replaces and deletes files and writes the metadata files.
 /// Returns how many files were downloaded rather than found in place.
 fn apply(
     api: &Api,
     game: &GameConfig,
     release: &Release,
     plan: &Plan,
-    dir: &Path,
+    lock: &mut InstallLock,
     report: &dyn Report,
 ) -> Result<usize> {
+    let dir = lock.dir();
     let tag = api.server.tag();
     fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
-    lock::hold(dir)?;
+    lock.hold()?;
     if game_running(dir) {
         return Err(Error::GameRunning);
     }
@@ -525,7 +536,10 @@ mod tests {
 
         let report = Recorder::default();
         let api = Api::for_tests(Server::EN, &report);
-        let downloaded = apply(&api, &game, &release, &plan, &dir, &report).unwrap();
+        let mut lock = InstallLock::new(&dir);
+        let downloaded = apply(&api, &game, &release, &plan, &mut lock, &report).unwrap();
+        let second = InstallLock::new(&dir).hold();
+        assert!(matches!(second, Err(Error::Locked { .. })), "{second:?}");
         assert_eq!(downloaded, 2);
         assert_eq!(fs::read(dir.join("sub/a.bin")).unwrap(), b"a.bin");
         assert_eq!(fs::read(dir.join("b.bin")).unwrap(), b"b.bin");
@@ -559,9 +573,9 @@ mod tests {
         let old = game_files(&metadata::old_files(&dir)).unwrap();
         let plan = super::plan(&files, &old, &dir);
         assert!(plan.download.is_empty() && plan.delete.is_empty());
-        apply(&api, &game, &release, &plan, &dir, &report).unwrap();
+        apply(&api, &game, &release, &plan, &mut lock, &report).unwrap();
         assert_eq!(metadata::state(&dir, "Arknights_EN"), complete());
-        lock::release(&dir);
+        drop(lock);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -595,14 +609,15 @@ mod tests {
         let report = Recorder::default();
         let api = Api::for_tests(Server::EN, &report);
         let game = test_game();
-        apply(&api, &game, &release, &plan, &dir, &report).unwrap_err();
+        let mut lock = InstallLock::new(&dir);
+        apply(&api, &game, &release, &plan, &mut lock, &report).unwrap_err();
         // The next run finds an incomplete install, and resumes it.
         assert_eq!(
             metadata::state(&dir, "Arknights_EN"),
             Some(State::Incomplete)
         );
         assert_eq!(metadata::old_files(&dir).len(), 1);
-        lock::release(&dir);
+        drop(lock);
         fs::remove_dir_all(&dir).unwrap();
     }
 
