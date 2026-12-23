@@ -2,8 +2,10 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::core::api::GameConfig;
 
@@ -31,6 +33,38 @@ pub fn test_target(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir.join("file")
+}
+
+/// Copies a program to run the copy. On Linux, `cp` does it: a file that's open for writing can't
+/// be run, and a program that another test is just starting has a copy of every file this process
+/// has open until it runs.
+pub fn copy_program(from: &Path, to: &Path) {
+    if cfg!(windows) {
+        fs::copy(from, to).unwrap();
+    } else {
+        assert!(
+            Command::new("cp")
+                .args([from, to])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+/// Whether `check` succeeds within a few seconds. For what a program that another test is just
+/// starting can get in the way of: on Linux it's a copy of this process until it runs.
+pub fn eventually(mut check: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if check() {
+            return true;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Records reported bytes and retries of requests, and ignores everything else.

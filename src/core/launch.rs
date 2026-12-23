@@ -211,7 +211,7 @@ mod tests {
     use std::fs;
     use std::process::{Child, Command, Stdio};
 
-    use crate::core::test_util::{Recorder, test_target};
+    use crate::core::test_util::{Recorder, copy_program, eventually, test_target};
 
     #[cfg(windows)]
     fn detached(commandline: Option<&str>) -> Launch<'_> {
@@ -227,7 +227,7 @@ mod tests {
         let dir = test_target("launch").parent().unwrap().to_path_buf();
         // A stand-in for the game; cmd.exe runs from any folder.
         let cmd = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32\\cmd.exe");
-        fs::copy(cmd, dir.join("Game.exe")).unwrap();
+        copy_program(&cmd, &dir.join("Game.exe"));
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         // Runs in the install folder, with the params; ".exe" added only when missing.
@@ -321,7 +321,7 @@ mod tests {
         } else {
             (PathBuf::from("/bin/sh"), "Game.exe", "-c")
         };
-        fs::copy(shell, dir.join(name)).unwrap();
+        copy_program(&shell, &dir.join(name));
         let foreground = Launch {
             commandline: None,
             foreground: true,
@@ -362,7 +362,7 @@ mod tests {
         } else {
             (PathBuf::from("/bin/sh"), "game")
         };
-        fs::copy(shell, dir.join(name)).unwrap();
+        copy_program(&shell, &dir.join(name));
         Command::new(dir.join(name))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -374,7 +374,7 @@ mod tests {
     fn running_game_detected() {
         // This process doesn't count, though its exe is in this folder.
         let me = std::env::current_exe().unwrap();
-        assert!(!game_running(me.parent().unwrap()));
+        assert!(eventually(|| !game_running(me.parent().unwrap())));
 
         let dir = test_target("running").parent().unwrap().to_path_buf();
         let game_dir = dir.join("sub");

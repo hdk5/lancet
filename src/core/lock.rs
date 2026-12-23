@@ -51,10 +51,7 @@ impl<'a> InstallLock<'a> {
 mod tests {
     use super::*;
 
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use crate::core::test_util::test_target;
+    use crate::core::test_util::{eventually, test_target};
 
     #[test]
     fn one_holder() {
@@ -71,14 +68,9 @@ mod tests {
         let other = test_target("lock-other").parent().unwrap().to_path_buf();
         InstallLock::new(&other).hold().unwrap();
         std::fs::remove_dir_all(&other).unwrap();
-        // Once given up, another holder may take it. On Linux not always at once: a program that
-        // another test is just starting has a copy of every open file until it runs.
+        // Once given up, another holder may take it.
         drop(lock);
-        let given_up = Instant::now();
-        while second.hold().is_err() {
-            assert!(given_up.elapsed().as_secs() < 5, "still locked");
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert!(eventually(|| second.hold().is_ok()), "still locked");
         drop(second);
         std::fs::remove_dir_all(&dir).unwrap();
     }
