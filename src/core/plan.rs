@@ -224,6 +224,7 @@ pub fn damaged(dir: &Path) -> Option<Damage> {
 mod tests {
     use super::*;
 
+    use crate::core::server::Server;
     use crate::core::test_util::{test_game, test_target};
 
     #[test]
@@ -242,7 +243,7 @@ mod tests {
                 size: "3".into(),
             },
         ];
-        metadata::write_manifest(&dir, "Arknights_EN", &test_game(), &entries).unwrap();
+        metadata::write_manifest(&dir, Server::EN, &test_game(), &entries).unwrap();
         assert_eq!(damaged(&dir), Some(Damage::Files(1)));
         fs::create_dir(dir.join("a")).unwrap();
         fs::write(dir.join("a/x.dll"), "ab").unwrap();

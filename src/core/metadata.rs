@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::core::api::{FileEntry, GameConfig};
 use crate::core::error::{FileAction, FileError, file_error};
+use crate::core::server::Server;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const CONFIG_FILE: &str = "game-launcher-config.json";
@@ -55,7 +56,7 @@ struct Config {
 /// `manifest.json`: version info plus the server's file list as received, duplicates included.
 pub fn write_manifest(
     dir: &Path,
-    tag: &str,
+    server: Server,
     game: &GameConfig,
     files: &[FileEntry],
 ) -> Result<(), FileError> {
@@ -73,7 +74,7 @@ pub fn write_manifest(
         })
         .collect();
     let mut manifest = Manifest {
-        name: tag,
+        name: server.tag(),
         version: &game.game_latest_version,
         basis: &game.game_latest_file_path,
         vc: String::new(),
@@ -84,9 +85,9 @@ pub fn write_manifest(
 }
 
 /// `game-launcher-config.json`: what to start and which version is installed.
-pub fn write_config(dir: &Path, tag: &str, game: &GameConfig) -> Result<(), FileError> {
+pub fn write_config(dir: &Path, server: Server, game: &GameConfig) -> Result<(), FileError> {
     let mut config = Config {
-        tag: tag.into(),
+        tag: server.tag().into(),
         name: game.game_start_exe_name.clone(),
         params: game.game_start_params.clone(),
         version: game.game_latest_version.clone(),
@@ -107,11 +108,11 @@ pub enum State {
     Incomplete,
 }
 
-/// The state of the install of `tag` in `dir`, if there's one.
-pub fn state(dir: &Path, tag: &str) -> Option<State> {
-    if let Some(installed) = installed(dir, tag) {
+/// The state of the install of `server` in `dir`, if there's one.
+pub fn state(dir: &Path, server: Server) -> Option<State> {
+    if let Some(installed) = installed(dir, server) {
         Some(State::Complete(installed))
-    } else if tags_named(dir).iter().any(|t| t == tag) {
+    } else if tags_named(dir).iter().any(|tag| tag == server.tag()) {
         Some(State::Incomplete)
     } else {
         None
@@ -119,7 +120,7 @@ pub fn state(dir: &Path, tag: &str) -> Option<State> {
 }
 
 /// Every game tag the metadata in `dir` names, read even when a `vc` is bad: the config's
-/// `tag` and the `name` in `manifest.json`.
+/// `tag` and the `name` in `manifest.json`. As text, since it may be one lancet doesn't know.
 pub fn tags_named(dir: &Path) -> Vec<String> {
     let mut tags = Vec::new();
     for (file, key) in [(CONFIG_FILE, "tag"), (MANIFEST_FILE, "name")] {
@@ -179,31 +180,36 @@ impl From<&GameConfig> for Installed {
     }
 }
 
-/// The install in `dir`, if it holds a complete install of `tag`: a `game-launcher-config.json`
-/// with that tag and a valid `vc`.
-fn installed(dir: &Path, tag: &str) -> Option<Installed> {
+/// The install in `dir`, if it holds a complete install of `server`: a
+/// `game-launcher-config.json` with its tag and a valid `vc`.
+fn installed(dir: &Path, server: Server) -> Option<Installed> {
     let object = read_object(&dir.join(CONFIG_FILE))?;
     if !vc_ok(&object, &[]) {
         return None;
     }
     let config: Config = serde_json::from_value(Value::Object(object)).ok()?;
-    (config.tag == tag).then_some(Installed {
+    (config.tag == server.tag()).then_some(Installed {
         version: config.version,
         exe: config.name,
         params: config.params,
     })
 }
 
-/// The `version` and `basis` in the local `manifest.json`, if its header's `vc` is valid.
-pub fn manifest_header(dir: &Path) -> Option<(String, String)> {
-    let mut manifest = read_object(&dir.join(MANIFEST_FILE))?;
+/// The version a `manifest.json` is for. These two are what the server finds its file list by.
+#[derive(Deserialize, PartialEq, Eq, Debug)]
+pub struct ManifestHeader {
+    pub version: String,
+    /// The `game_latest_file_path` of that version.
+    pub basis: String,
+}
+
+/// The header of the local `manifest.json`, if its `vc` is valid.
+pub fn manifest_header(dir: &Path) -> Option<ManifestHeader> {
+    let manifest = read_object(&dir.join(MANIFEST_FILE))?;
     if !vc_ok(&manifest, &["files"]) {
         return None;
     }
-    match (manifest.remove("version"), manifest.remove("basis")) {
-        (Some(Value::String(version)), Some(Value::String(basis))) => Some((version, basis)),
-        _ => None,
-    }
+    serde_json::from_value(Value::Object(manifest)).ok()
 }
 
 /// The file list of the local `manifest.json`: the entries with a valid `vc`, even if the
@@ -311,7 +317,6 @@ mod tests {
 
     use serde_json::json;
 
-    /// Expected `vc` values come from a real install written by the official launcher.
     #[test]
     fn versions() {
         use Ordering::*;
@@ -323,6 +328,7 @@ mod tests {
         assert_eq!(version_cmp("44.0.0b", "44.0.0"), Equal);
     }
 
+    /// Expected `vc` values come from a real install written by the official launcher.
     #[test]
     fn matches_official_files() {
         let dir = std::env::temp_dir().join(format!("lancet-metadata-{}", std::process::id()));
@@ -334,7 +340,7 @@ mod tests {
             size: "675304".into(),
         }];
 
-        write_manifest(&dir, "Arknights_EN", &game, &files).unwrap();
+        write_manifest(&dir, Server::EN, &game, &files).unwrap();
         let text = fs::read_to_string(dir.join(MANIFEST_FILE)).unwrap();
         assert!(
             text.contains(r#""vc": "Q6IZA1v9f0KD05RV+cgCfw==""#),
@@ -347,14 +353,9 @@ mod tests {
         let old = old_files(&dir);
         assert_eq!(old.len(), 1);
         assert_eq!(old[0].hash, "7513237676524996302");
-        let (version, basis) = manifest_header(&dir).unwrap();
-        assert_eq!(
-            (version, basis),
-            (
-                game.game_latest_version.clone(),
-                game.game_latest_file_path.clone()
-            )
-        );
+        let header = manifest_header(&dir).unwrap();
+        assert_eq!(header.version, game.game_latest_version);
+        assert_eq!(header.basis, game.game_latest_file_path);
 
         // Only the entries matter: written back without the header, they're still read. An entry
         // with a bad vc is left out.
@@ -374,7 +375,7 @@ mod tests {
         write_json(&dir.join(MANIFEST_FILE), &json!({"files": [bad]})).unwrap();
         assert!(old_files(&dir).is_empty());
 
-        write_config(&dir, "Arknights_EN", &game).unwrap();
+        write_config(&dir, Server::EN, &game).unwrap();
         let text = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
         assert!(
             text.contains(r#""vc": "C4wYaAkhlT8UqYaWoy/65Q==""#),
@@ -387,29 +388,22 @@ mod tests {
         };
         // What's written is also what an install or update reports without reading it back.
         assert_eq!(installed, Installed::from(&game));
-        assert_eq!(
-            state(&dir, "Arknights_EN"),
-            Some(State::Complete(installed))
-        );
-        assert_eq!(state(&dir, "Arknights_JP"), None);
+        assert_eq!(state(&dir, Server::EN), Some(State::Complete(installed)));
+        assert_eq!(state(&dir, Server::JP), None);
 
         let tampered = text.replace("043.0.0", "044.0.0");
         fs::write(dir.join(CONFIG_FILE), tampered).unwrap();
-        assert_eq!(
-            state(&dir, "Arknights_EN"),
-            Some(State::Incomplete),
-            "bad vc"
-        );
+        assert_eq!(state(&dir, Server::EN), Some(State::Incomplete), "bad vc");
 
         // Only manifest.json: a new install that was interrupted, or the official launcher
         // deleted a bad config.
-        write_manifest(&dir, "Arknights_EN", &game, &files).unwrap();
+        write_manifest(&dir, Server::EN, &game, &files).unwrap();
         fs::remove_file(dir.join(CONFIG_FILE)).unwrap();
-        assert_eq!(state(&dir, "Arknights_EN"), Some(State::Incomplete));
-        assert_eq!(state(&dir, "Arknights_JP"), None);
+        assert_eq!(state(&dir, Server::EN), Some(State::Incomplete));
+        assert_eq!(state(&dir, Server::JP), None);
         assert_eq!(tags_named(&dir), ["Arknights_EN"]);
         fs::remove_file(dir.join(MANIFEST_FILE)).unwrap();
-        assert_eq!(state(&dir, "Arknights_EN"), None);
+        assert_eq!(state(&dir, Server::EN), None);
         assert!(tags_named(&dir).is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -448,20 +442,20 @@ mod tests {
             "version": "043.0.0", "gameUninstallScript": "", "newField": "x"}),
         );
         write_json(&path, &extra).unwrap();
-        let found = installed(&dir, "Arknights_EN").unwrap();
+        let found = installed(&dir, Server::EN).unwrap();
         assert_eq!(found.params, ["-a", "-b"]);
 
         // Another key order: valid with the vc computed in that order ...
         let reordered = with_vc(json!({"version": "043.0.0", "tag": "Arknights_EN",
             "name": "Arknights", "params": [], "gameUninstallScript": ""}));
         write_json(&path, &reordered).unwrap();
-        assert!(installed(&dir, "Arknights_EN").is_some());
+        assert!(installed(&dir, Server::EN).is_some());
 
         // ... but not with the vc of the official order.
         let mut wrong = reordered;
         wrong["vc"] = "C4wYaAkhlT8UqYaWoy/65Q==".into();
         write_json(&path, &wrong).unwrap();
-        assert!(installed(&dir, "Arknights_EN").is_none());
+        assert!(installed(&dir, Server::EN).is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

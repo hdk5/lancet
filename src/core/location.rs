@@ -119,7 +119,7 @@ pub fn find_installs(path: Option<&Path>, cwd: &Path, server: Server) -> Vec<Ins
     candidates(path, cwd, server)
         .into_iter()
         .filter_map(|dir| {
-            let state = metadata::state(&dir, server.tag())?;
+            let state = metadata::state(&dir, server)?;
             Some(Install { dir, state })
         })
         .collect()
@@ -229,12 +229,12 @@ mod tests {
         let game = test_game();
         let kr = cwd.join("Arknights_KR");
         fs::create_dir(&kr).unwrap();
-        metadata::write_manifest(&kr, "Arknights_KR", &game, &[]).unwrap();
+        metadata::write_manifest(&kr, Server::KR, &game, &[]).unwrap();
         assert_eq!(choose(None), (Server::KR, ServerSource::Install));
         assert_eq!(choose_in("ja").0, Server::KR, "an install beats the locale");
 
         // The current directory itself holds a JP install: both found, JP preferred.
-        metadata::write_config(&cwd, "Arknights_JP", &game).unwrap();
+        metadata::write_config(&cwd, Server::JP, &game).unwrap();
         let both = ServerSource::SeveralInstalls(vec![Server::JP, Server::KR]);
         assert_eq!(choose(None), (Server::JP, both));
         assert_eq!(choose(Some(Server::KR)).0, Server::KR);
@@ -252,7 +252,7 @@ mod tests {
         // A damaged install still names its server.
         let damaged = cwd.join("damaged");
         fs::create_dir(&damaged).unwrap();
-        metadata::write_manifest(&damaged, "Arknights_KR", &game, &[]).unwrap();
+        metadata::write_manifest(&damaged, Server::KR, &game, &[]).unwrap();
         assert_eq!(
             choose_server(None, Some(&damaged), &cwd, None).0,
             Server::KR
@@ -317,7 +317,7 @@ mod tests {
         let sub = cwd.join("Arknights_EN");
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("other.txt"), "").unwrap();
-        metadata::write_manifest(&sub, "Arknights_EN", &game, &[]).unwrap();
+        metadata::write_manifest(&sub, Server::EN, &game, &[]).unwrap();
         assert_eq!(dir(None, en), (sub.clone(), Some(State::Incomplete)));
         assert_eq!(source(None), FolderSource::Found);
         // ... but not for another server.
@@ -325,10 +325,10 @@ mod tests {
 
         // A complete install wins over an incomplete one, wherever it is.
         let complete = || Some(State::Complete(Installed::from(&game)));
-        metadata::write_config(&cwd, "Arknights_EN", &game).unwrap();
+        metadata::write_config(&cwd, Server::EN, &game).unwrap();
         assert_eq!(dir(None, en), (cwd.clone(), complete()));
         // With two complete ones, the first in candidate order, with a warning.
-        metadata::write_config(&sub, "Arknights_EN", &game).unwrap();
+        metadata::write_config(&sub, Server::EN, &game).unwrap();
         assert_eq!(dir(None, en), (cwd.clone(), complete()));
         // A path given: only that folder is checked.
         assert_eq!(dir(Some(&sub), en), (sub.clone(), complete()));
@@ -340,7 +340,7 @@ mod tests {
     fn server_and_folder_agree() {
         let dir = test_target("agree").parent().unwrap().to_path_buf();
         let game = test_game();
-        metadata::write_manifest(&dir, "Arknights_JP", &game, &[]).unwrap();
+        metadata::write_manifest(&dir, Server::JP, &game, &[]).unwrap();
         let check = |state| {
             let folder = Folder {
                 dir: dir.clone(),
@@ -363,13 +363,17 @@ mod tests {
 
         assert_eq!(wrong_tag(None).as_deref(), Some("Arknights_JP"));
         // Metadata of another server counts even next to an install of this one.
-        metadata::write_config(&dir, "Arknights_EN", &game).unwrap();
+        metadata::write_config(&dir, Server::EN, &game).unwrap();
         let complete = || Some(State::Complete(Installed::from(&game)));
         assert_eq!(wrong_tag(complete()).as_deref(), Some("Arknights_JP"));
-        metadata::write_manifest(&dir, "Arknights_EN", &game, &[]).unwrap();
+        metadata::write_manifest(&dir, Server::EN, &game, &[]).unwrap();
         check(complete()).unwrap();
         // So does a tag lancet doesn't know.
-        metadata::write_manifest(&dir, "Arknights_CN", &game, &[]).unwrap();
+        fs::write(
+            dir.join(metadata::MANIFEST_FILE),
+            r#"{"name": "Arknights_CN"}"#,
+        )
+        .unwrap();
         assert_eq!(wrong_tag(complete()).as_deref(), Some("Arknights_CN"));
         fs::remove_dir_all(&dir).unwrap();
     }

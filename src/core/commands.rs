@@ -10,7 +10,7 @@ use crate::core::error::{Error, FileAction, FileList, Result, file_error};
 use crate::core::launch::{Launch, check_commandline, game_running, launch};
 use crate::core::location::{Folder, ServerSource, check_folder, choose_server, install_folder};
 use crate::core::lock::InstallLock;
-use crate::core::metadata::{self, Installed, State};
+use crate::core::metadata::{self, Installed, ManifestHeader, State};
 use crate::core::plan::{
     Damage, GameFile, Plan, damaged, download_size, game_files, plan, size_ok,
 };
@@ -280,7 +280,7 @@ fn old_list(
     dir: &Path,
     report: &dyn Report,
 ) -> Result<Vec<GameFile>> {
-    let Some((version, basis)) = metadata::manifest_header(dir) else {
+    let Some(ManifestHeader { version, basis }) = metadata::manifest_header(dir) else {
         return game_files(&metadata::old_files(dir)).map_err(|error| Error::FileList {
             list: FileList::Local(dir.to_path_buf()),
             error,
@@ -412,7 +412,7 @@ fn apply(
     report: &dyn Report,
 ) -> Result<usize> {
     let dir = lock.dir();
-    let tag = api.server.tag();
+    let server = api.server;
     fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
     lock.hold()?;
     if game_running(dir) {
@@ -421,14 +421,14 @@ fn apply(
     // A new install writes manifest.json first, so an interrupted one is found and resumed as
     // an incomplete install. An update keeps the old metadata until the
     // end: its old version is what makes the next run resume it.
-    if metadata::state(dir, tag).is_none() {
-        metadata::write_manifest(dir, tag, game, &release.manifest.file)?;
+    if metadata::state(dir, server).is_none() {
+        metadata::write_manifest(dir, server, game, &release.manifest.file)?;
     }
     let downloaded = download_all(&api.client, release, &plan.download, dir, report)?;
     replace_files(dir, &plan.download)?;
     delete_files(dir, &plan.delete, &plan.known, report)?;
-    metadata::write_manifest(dir, tag, game, &release.manifest.file)?;
-    metadata::write_config(dir, tag, game)?;
+    metadata::write_manifest(dir, server, game, &release.manifest.file)?;
+    metadata::write_config(dir, server, game)?;
     Ok(downloaded)
 }
 
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn mismatches_stop_before_any_request() {
         let dir = test_target("mismatch").parent().unwrap().to_path_buf();
-        metadata::write_config(&dir, "Arknights_EN", &test_game()).unwrap();
+        metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
         let run_with = |server, path: &Path| {
             let options = Options {
                 server,
@@ -459,7 +459,7 @@ mod tests {
             "{err:?}"
         );
         // Mixed metadata: whichever server is chosen, the other one's metadata disagrees.
-        metadata::write_manifest(&dir, "Arknights_KR", &test_game(), &[]).unwrap();
+        metadata::write_manifest(&dir, Server::KR, &test_game(), &[]).unwrap();
         let err = run_with(None, &dir);
         assert!(matches!(err, Error::WrongServer { .. }), "{err:?}");
         fs::remove_dir_all(&dir).unwrap();
@@ -494,7 +494,7 @@ mod tests {
         };
         let find = || find_target(&options, &Recorder::default()).unwrap();
         assert_eq!(find().folder.state, None);
-        metadata::write_config(&dir, "Arknights_EN", &test_game()).unwrap();
+        metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
         let installed = Installed::from(&test_game());
         assert_eq!(find().folder.installed(), Some(&installed));
         fs::remove_dir_all(&dir).unwrap();
@@ -549,13 +549,13 @@ mod tests {
         );
         // The metadata is the official launcher's.
         let complete = || Some(State::Complete(Installed::from(&game)));
-        assert_eq!(metadata::state(&dir, "Arknights_EN"), complete());
+        assert_eq!(metadata::state(&dir, Server::EN), complete());
         assert_eq!(
             metadata::manifest_header(&dir),
-            Some((
-                game.game_latest_version.clone(),
-                game.game_latest_file_path.clone()
-            ))
+            Some(ManifestHeader {
+                version: game.game_latest_version.clone(),
+                basis: game.game_latest_file_path.clone(),
+            })
         );
         assert_eq!(
             metadata::old_files(&dir).len(),
@@ -569,12 +569,12 @@ mod tests {
             game_latest_version: "042.0.0".into(),
             ..test_game()
         };
-        metadata::write_config(&dir, "Arknights_EN", &old_game).unwrap();
+        metadata::write_config(&dir, Server::EN, &old_game).unwrap();
         let old = game_files(&metadata::old_files(&dir)).unwrap();
         let plan = super::plan(&files, &old, &dir);
         assert!(plan.download.is_empty() && plan.delete.is_empty());
         apply(&api, &game, &release, &plan, &mut lock, &report).unwrap();
-        assert_eq!(metadata::state(&dir, "Arknights_EN"), complete());
+        assert_eq!(metadata::state(&dir, Server::EN), complete());
         drop(lock);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -612,10 +612,7 @@ mod tests {
         let mut lock = InstallLock::new(&dir);
         apply(&api, &game, &release, &plan, &mut lock, &report).unwrap_err();
         // The next run finds an incomplete install, and resumes it.
-        assert_eq!(
-            metadata::state(&dir, "Arknights_EN"),
-            Some(State::Incomplete)
-        );
+        assert_eq!(metadata::state(&dir, Server::EN), Some(State::Incomplete));
         assert_eq!(metadata::old_files(&dir).len(), 1);
         drop(lock);
         fs::remove_dir_all(&dir).unwrap();
