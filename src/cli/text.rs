@@ -11,8 +11,8 @@ use indicatif::BinaryBytes;
 
 use crate::core::{
     Address, CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event,
-    FeedError, FileAction, FileError, FileList, FileListError, Folder, MANIFEST_FILE, PathProblem,
-    ReplyProblem, RequestError, Server, ServerSource, State, quote_word,
+    FeedError, FileAction, FileError, FileList, FileListError, MANIFEST_FILE, PathProblem,
+    ReplyProblem, RequestError, Server, ServerSource, State, Status, quote_word,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -35,18 +35,13 @@ pub enum Kind {
 pub fn event(event: &Event) -> (Kind, String) {
     use Kind::*;
     match event {
-        Event::Chosen {
-            server,
-            source,
-            folder,
-            new_folder,
-        } => {
+        Event::Chosen { target, new_folder } => {
             let note = if *new_folder { " (new folder)" } else { "" };
             let text = format!(
                 "Server:   {} ({})\nLocation: {}{note}",
-                server.name(),
-                server_source(source),
-                folder.dir.display()
+                target.server.name(),
+                server_source(&target.source),
+                target.folder.dir.display()
             );
             (Info, text)
         }
@@ -59,22 +54,6 @@ pub fn event(event: &Event) -> (Kind, String) {
             );
             (Warning, text)
         }
-
-        Event::StatusInstall {
-            server,
-            source,
-            folder,
-            installed,
-        } => (Info, status_install(*server, source, folder, *installed)),
-        Event::StatusLatest {
-            version,
-            up_to_date,
-        } => {
-            let note = if *up_to_date { " (up to date)" } else { "" };
-            (Info, format!("Latest:    {version}{note}"))
-        }
-        Event::StatusNoLatest(e) => (Info, format!("Latest:    couldn't check: {}", error(e))),
-        Event::StatusDownload(size) => (Info, format!("Download:  {}", download_size(size))),
 
         Event::LauncherVersion { version, url } => (
             Detail,
@@ -358,24 +337,37 @@ fn server_source(source: &ServerSource) -> String {
     }
 }
 
-fn status_install(
-    server: Server,
-    source: &ServerSource,
-    folder: &Folder,
-    installed: Option<&str>,
-) -> String {
-    let note = match folder.state {
+/// The part of the status that needs no server.
+pub fn status(status: &Status) -> String {
+    let target = &status.target;
+    let note = match target.folder.state {
         Some(State::Complete) => "",
         Some(State::Incomplete) => " (incomplete)",
         None => " (new install)",
     };
     format!(
         "Server:    {} ({})\nLocation:  {}{note}\nInstalled: {}",
-        server.name(),
-        server_source(source),
-        folder.dir.display(),
-        installed.unwrap_or("-")
+        target.server.name(),
+        server_source(&target.source),
+        target.folder.dir.display(),
+        status.installed.as_deref().unwrap_or("-")
     )
+}
+
+/// The latest version, for the status.
+pub fn status_latest(version: &str, up_to_date: bool) -> String {
+    let note = if up_to_date { " (up to date)" } else { "" };
+    format!("Latest:    {version}{note}")
+}
+
+/// Why the status has no latest version.
+pub fn status_no_latest(e: &Error) -> String {
+    format!("Latest:    couldn't check: {}", error(e))
+}
+
+/// What an install or update would download, for the status.
+pub fn status_download(size: &DownloadSize) -> String {
+    format!("Download:  {}", download_size(size))
 }
 
 /// What will be downloaded and deleted, a line each. Nothing to download or delete has no line.
@@ -537,7 +529,7 @@ mod tests {
 
     use ureq::http::StatusCode;
 
-    use crate::core::{FailedDownload, FolderSource, split_words};
+    use crate::core::{FailedDownload, Folder, FolderSource, Target, split_words};
 
     #[test]
     fn plain_progress() {
@@ -575,16 +567,19 @@ mod tests {
 
     #[test]
     fn chosen_server_and_folder() {
-        let folder = Folder {
-            dir: "games".into(),
-            source: FolderSource::Default,
-            state: None,
-        };
         let chosen = |source: ServerSource, new_folder| {
-            event(&Event::Chosen {
+            let folder = Folder {
+                dir: "games".into(),
+                source: FolderSource::Default,
+                state: None,
+            };
+            let target = Target {
                 server: Server::JP,
-                source: &source,
-                folder: &folder,
+                source,
+                folder,
+            };
+            event(&Event::Chosen {
+                target: &target,
                 new_folder,
             })
         };
@@ -601,6 +596,37 @@ mod tests {
             "Server:   JP (installs found for JP, KR; choose another with --server)\n\
              Location: games"
         );
+    }
+
+    #[test]
+    fn status_lines() {
+        let shown = |state, installed: Option<&str>| {
+            status(&Status {
+                target: Target {
+                    server: Server::KR,
+                    source: ServerSource::Given,
+                    folder: Folder {
+                        dir: "games".into(),
+                        source: FolderSource::Given,
+                        state,
+                    },
+                },
+                installed: installed.map(String::from),
+            })
+        };
+        assert_eq!(
+            shown(Some(State::Complete), Some("43.0.0")),
+            "Server:    KR (from --server)\nLocation:  games\nInstalled: 43.0.0"
+        );
+        assert_eq!(
+            shown(None, None),
+            "Server:    KR (from --server)\nLocation:  games (new install)\nInstalled: -"
+        );
+        assert_eq!(
+            status_latest("43.0.0", true),
+            "Latest:    43.0.0 (up to date)"
+        );
+        assert_eq!(status_latest("43.0.0", false), "Latest:    43.0.0");
     }
 
     #[test]

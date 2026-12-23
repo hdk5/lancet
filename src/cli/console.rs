@@ -36,6 +36,11 @@ impl Console {
         }
     }
 
+    /// Shows normal output.
+    pub fn info(&self, line: &str) {
+        self.print(line, false);
+    }
+
     /// Shows the error lancet exits with.
     pub fn error(&self, error: &Error) {
         self.print(&format!("Error: {}", text::error(error)), true);

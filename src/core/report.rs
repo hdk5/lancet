@@ -5,19 +5,17 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::core::api::{FeedError, RequestError};
+use crate::core::commands::Target;
 use crate::core::download::DownloadError;
 use crate::core::error::Error;
-use crate::core::location::Folder;
 use crate::core::plan::Damage;
-use crate::core::server::{Server, ServerSource};
+use crate::core::server::Server;
 
 /// Something that happened, or is about to.
 pub enum Event<'a> {
     /// The server and the folder a command works on. `new_folder`: it doesn't exist yet.
     Chosen {
-        server: Server,
-        source: &'a ServerSource,
-        folder: &'a Folder,
+        target: &'a Target,
         new_folder: bool,
     },
     /// Several complete installs of `server` were found; the first one is used.
@@ -25,23 +23,6 @@ pub enum Event<'a> {
         server: Server,
         dirs: &'a [PathBuf],
     },
-
-    /// For status: the server, the folder, and the version of a complete install.
-    StatusInstall {
-        server: Server,
-        source: &'a ServerSource,
-        folder: &'a Folder,
-        installed: Option<&'a str>,
-    },
-    /// For status: the server's latest version, and whether the install has it.
-    StatusLatest {
-        version: &'a str,
-        up_to_date: bool,
-    },
-    /// For status: the latest version couldn't be read.
-    StatusNoLatest(&'a Error),
-    /// For status: what an install or update would download.
-    StatusDownload(DownloadSize),
 
     /// The official launcher's version, sent in requests, was read from its feed at `url`.
     LauncherVersion {

@@ -2,9 +2,9 @@
 //! starting the game.
 //!
 //! [`run`] runs a [`Command`]. It tells a [`Report`] what happens, as [`Event`]s and
-//! [`Progress`], and returns an [`Error`] if it fails. All of these carry facts rather than text:
-//! wording them is up to the interface. The modules are private, so what's listed here is all an
-//! interface can use.
+//! [`Progress`], and returns an [`Error`] if it fails. [`status`] answers what's installed, and
+//! what the server has. All of these carry facts rather than text: wording them is up to the
+//! interface. The modules are private, so what's listed here is all an interface can use.
 
 mod api;
 mod commands;
@@ -22,11 +22,11 @@ mod server;
 mod test_util;
 
 pub use api::{Address, FeedError, ReplyProblem, RequestError};
-pub use commands::{Command, Options, run};
+pub use commands::{Command, Options, Status, run, status};
 pub use download::DownloadError;
 pub use error::{Error, FileAction, FileError, FileList};
 pub use launch::{CommandlineError, quote_word};
-pub use location::{Folder, FolderSource};
+pub use location::FolderSource;
 pub use metadata::{MANIFEST_FILE, State};
 pub use plan::{Damage, EntryProblem, FileListError, PathProblem};
 pub use report::{DownloadSize, Event, Progress, Report};
@@ -34,4 +34,4 @@ pub use server::{Server, ServerSource};
 
 // Needed by name only in the interface's tests so far.
 #[cfg(test)]
-pub use {download::FailedDownload, launch::split_words};
+pub use {commands::Target, download::FailedDownload, launch::split_words, location::Folder};

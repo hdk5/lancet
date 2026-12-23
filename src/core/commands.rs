@@ -1,4 +1,4 @@
-//! What lancet's commands do: install, update, verify and status.
+//! What lancet does: installing, updating, verifying and starting the game, and its status.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::fs;
@@ -34,8 +34,6 @@ pub enum Command {
     },
     /// Check every file's checksum and download damaged ones again.
     Verify,
-    /// Show the server, folder, and installed and latest versions.
-    Status,
 }
 
 /// The global options.
@@ -49,8 +47,16 @@ pub struct Options {
     pub foreground: bool,
 }
 
-/// Runs a command: chooses the server and the folder, then does what the command says.
-pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<()> {
+/// The install to work on, or where a new one goes.
+pub struct Target {
+    pub server: Server,
+    /// Why the server was chosen.
+    pub source: ServerSource,
+    pub folder: Folder,
+}
+
+/// Chooses the server and the folder, and checks that `options` can be used with them.
+fn choose(options: &Options, report: &dyn Report) -> Result<Target> {
     let locale = platform::user_locale();
     let cwd = std::env::current_dir().map_err(Error::CurrentDir)?;
     // Resolved against the current directory; on Windows this also removes `.` and `..`.
@@ -64,23 +70,29 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     let (server, source) = choose_server(options.server, path, &cwd, locale.as_deref());
     let folder = install_folder(path, &cwd, server, report);
     check_folder(&folder, server, &source)?;
-    let (dir, state) = (&folder.dir, folder.state);
+    if let Some(commandline) = &options.commandline {
+        check_commandline(&folder.dir, commandline)?;
+    }
+    Ok(Target {
+        server,
+        source,
+        folder,
+    })
+}
+
+/// Runs a command: chooses the server and the folder, then does what the command says.
+pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<()> {
+    let target = choose(options, report)?;
+    let server = target.server;
+    let (dir, state) = (&target.folder.dir, target.folder.state);
     let how = Launch {
         commandline: options.commandline.as_deref(),
         foreground: options.foreground,
     };
-    if let Some(commandline) = how.commandline {
-        check_commandline(dir, commandline)?;
-    }
     let found = state.is_some();
 
-    if let Command::Status = command {
-        return status(server, &source, &folder, report);
-    }
     report.event(Event::Chosen {
-        server,
-        source: &source,
-        folder: &folder,
+        target: &target,
         new_folder: !dir.exists(),
     });
     // Commands that may write lock the install first. A new install's
@@ -118,7 +130,6 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
             server,
             dir: dir.clone(),
         }),
-        Command::Status => unreachable!("handled above"),
     }
 }
 
@@ -338,48 +349,67 @@ fn verify(api: &Api, dir: &Path, report: &dyn Report) -> Result<()> {
     Ok(())
 }
 
-/// `lancet status`.
-fn status(
-    server: Server,
-    source: &ServerSource,
-    folder: &Folder,
-    report: &dyn Report,
-) -> Result<()> {
-    let dir = &folder.dir;
-    let installed = metadata::installed(dir, server.tag()).map(|i| i.version);
-    report.event(Event::StatusInstall {
-        server,
-        source,
-        folder,
-        installed: installed.as_deref(),
-    });
+/// What there is to know about an install without the server.
+pub struct Status {
+    pub target: Target,
+    /// The version of a complete install.
+    pub installed: Option<String>,
+}
 
-    let api = Api::connect(server, report);
-    let game = match api.game_config() {
-        Ok(game) => game,
-        Err(e) => {
-            report.event(Event::StatusNoLatest(&e));
-            return Ok(());
-        }
-    };
-    let latest = &game.game_latest_version;
-    let up_to_date = folder.state == Some(State::Complete)
-        && installed.is_some_and(|v| version_cmp(&v, latest) != CmpOrdering::Less);
-    report.event(Event::StatusLatest {
-        version: latest,
-        up_to_date,
-    });
-    if up_to_date {
-        return Ok(());
+/// Chooses the server and the folder like [`run`], and looks at the install there. Makes no
+/// request: [`Status::latest`] does.
+pub fn status(options: &Options, report: &dyn Report) -> Result<Status> {
+    let target = choose(options, report)?;
+    let installed = metadata::installed(&target.folder.dir, target.server.tag());
+    Ok(Status {
+        target,
+        installed: installed.map(|i| i.version),
+    })
+}
+
+impl Status {
+    /// Asks the server for the latest version.
+    pub fn latest<'a>(&'a self, report: &'a dyn Report) -> Result<Latest<'a>> {
+        let folder = &self.target.folder;
+        let api = Api::connect(self.target.server, report);
+        let game = api.game_config()?;
+        let has_latest =
+            |v: &String| version_cmp(v, &game.game_latest_version) != CmpOrdering::Less;
+        Ok(Latest {
+            up_to_date: folder.state == Some(State::Complete)
+                && self.installed.as_ref().is_some_and(has_latest),
+            api,
+            game,
+            dir: &folder.dir,
+            report,
+        })
     }
-    let release = api.release(&game)?;
-    let files = latest_files(&release)?;
-    let old = old_list(&api, &game, &files, dir, report)?;
-    let plan = plan(&files, &old, dir);
-    let likely = likely_downloads(&plan, &old, dir);
-    let size = size_of(&likely, files.len(), dir);
-    report.event(Event::StatusDownload(size));
-    Ok(())
+}
+
+/// The latest version, compared with an install.
+pub struct Latest<'a> {
+    /// Whether the install is complete and has this version.
+    pub up_to_date: bool,
+    api: Api<'a>,
+    game: GameConfig,
+    dir: &'a Path,
+    report: &'a dyn Report,
+}
+
+impl Latest<'_> {
+    pub fn version(&self) -> &str {
+        &self.game.game_latest_version
+    }
+
+    /// Asks the server what an install or update would download.
+    pub fn download_size(&self) -> Result<DownloadSize> {
+        let release = self.api.release(&self.game)?;
+        let files = latest_files(&release)?;
+        let old = old_list(&self.api, &self.game, &files, self.dir, self.report)?;
+        let plan = plan(&files, &old, self.dir);
+        let likely = likely_downloads(&plan, &old, self.dir);
+        Ok(size_of(&likely, files.len(), self.dir))
+    }
 }
 
 /// Carries out a plan: downloads, then replaces and deletes files and writes the metadata files.
@@ -444,7 +474,7 @@ mod tests {
                 path: Some(path.to_path_buf()),
                 ..Default::default()
             };
-            run(Command::Status, &options, &Recorder::default()).unwrap_err()
+            choose(&options, &Recorder::default()).err().unwrap()
         };
         let err = run_with(Some(Server::JP), &dir);
         assert!(
@@ -470,12 +500,29 @@ mod tests {
             commandline: Some("\"umu-run %command%".into()),
             ..Default::default()
         };
-        // Status, which reports a failed request without failing: only the check gives an error.
-        let err = run(Command::Status, &options, &Recorder::default()).unwrap_err();
+        let err = choose(&options, &Recorder::default()).err().unwrap();
         assert!(
             matches!(err, Error::Commandline(CommandlineError::UnclosedQuote)),
             "{err:?}"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_of_an_install() {
+        let dir = test_target("status").parent().unwrap().to_path_buf();
+        let options = Options {
+            server: Some(Server::EN),
+            path: Some(dir.clone()),
+            ..Default::default()
+        };
+        let read = || status(&options, &Recorder::default()).unwrap();
+        let empty = read();
+        assert_eq!((empty.target.folder.state, empty.installed), (None, None));
+        metadata::write_config(&dir, "Arknights_EN", &test_game()).unwrap();
+        let complete = read();
+        assert_eq!(complete.target.folder.state, Some(State::Complete));
+        assert_eq!(complete.installed.as_deref(), Some("043.0.0"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

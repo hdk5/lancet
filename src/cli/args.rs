@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 
-use crate::core::{self, Server};
+use crate::core::Server;
 
 #[derive(Parser)]
 #[command(
@@ -60,19 +60,6 @@ pub enum Command {
     Verify,
     /// Show the server, folder, and installed and latest versions
     Status,
-}
-
-/// What to run for the command given; without one, the default.
-pub fn to_command(command: Option<Command>) -> core::Command {
-    use core::Command as Core;
-    match command {
-        None => Core::Default,
-        Some(Command::Install) => Core::Install,
-        Some(Command::Update) => Core::Update,
-        Some(Command::Launch { offline }) => Core::Launch { offline },
-        Some(Command::Verify) => Core::Verify,
-        Some(Command::Status) => Core::Status,
-    }
 }
 
 #[cfg(test)]

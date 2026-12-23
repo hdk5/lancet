@@ -13,7 +13,7 @@ use clap::Parser;
 
 use crate::core::{self, Error, FolderSource, Options, ServerSource};
 use crate::platform;
-use args::{Args, to_command};
+use args::{Args, Command};
 use console::Console;
 
 /// The exit code for command-line options that are wrong, which is also clap's.
@@ -41,7 +41,7 @@ pub fn main() -> ExitCode {
         // shares it. Otherwise lancet's window closes when it exits, as after a double-click.
         foreground: io::stdin().is_terminal() && !platform::console_is_own(),
     };
-    let Err(e) = core::run(to_command(args.command), &options, &console) else {
+    let Err(e) = run(args.command, &options, &console) else {
         return ExitCode::SUCCESS;
     };
     console.error(&e);
@@ -50,6 +50,39 @@ pub fn main() -> ExitCode {
         true => ExitCode::from(USAGE),
         false => ExitCode::FAILURE,
     }
+}
+
+/// Runs the command given; without one, the default.
+fn run(command: Option<Command>, options: &Options, console: &Console) -> Result<(), Error> {
+    use core::Command as Core;
+    let command = match command {
+        None => Core::Default,
+        Some(Command::Install) => Core::Install,
+        Some(Command::Update) => Core::Update,
+        Some(Command::Launch { offline }) => Core::Launch { offline },
+        Some(Command::Verify) => Core::Verify,
+        Some(Command::Status) => return status(options, console),
+    };
+    core::run(command, options, console)
+}
+
+/// Shows the status, each part as soon as it's known: what needs the server can take a while. A
+/// server that can't be asked for the latest version is part of the status, not an error.
+fn status(options: &Options, console: &Console) -> Result<(), Error> {
+    let status = core::status(options, console)?;
+    console.info(&text::status(&status));
+    let latest = match status.latest(console) {
+        Ok(latest) => latest,
+        Err(e) => {
+            console.info(&text::status_no_latest(&e));
+            return Ok(());
+        }
+    };
+    console.info(&text::status_latest(latest.version(), latest.up_to_date));
+    if !latest.up_to_date {
+        console.info(&text::status_download(&latest.download_size()?));
+    }
+    Ok(())
 }
 
 /// Whether the options given are to blame for `e`: a bad `--commandline`, or a `--server` or
