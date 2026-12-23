@@ -1,5 +1,6 @@
-//! Shows what the work reports: events as lines of text, a download as one progress line redrawn
-//! in place, or a plain line every 5 seconds when output isn't a terminal.
+//! Reading and writing on the console. Events and errors are shown as lines of text, and a download
+//! as one progress line redrawn in place, or a plain line every 5 seconds when output isn't a
+//! terminal.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,10 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use indicatif::{BinaryBytes, ProgressBar, ProgressStyle};
+use indicatif::{ProgressBar, ProgressStyle};
 
 use super::text::{self, Kind};
-use crate::core::{Event, Progress, Report};
+use crate::core::{Error, Event, Progress, Report};
+use crate::platform;
 
 pub struct Console {
     verbose: bool,
@@ -32,6 +34,11 @@ impl Console {
             verbose,
             download: Mutex::new(None),
         }
+    }
+
+    /// Shows the error lancet exits with.
+    pub fn error(&self, error: &Error) {
+        self.print(&format!("Error: {}", text::error(error)), true);
     }
 
     /// Prints a line without breaking the progress line. A closed output, such as a pipe whose
@@ -114,6 +121,15 @@ impl Report for Console {
     }
 }
 
+/// After an error, when lancet's window closes as it exits (started by double-clicking it or
+/// from a shortcut): keeps it open long enough to read the error.
+pub fn pause_if_own() {
+    if platform::console_is_own() {
+        let _ = write!(io::stderr(), "Press Enter to exit");
+        let _ = io::stdin().read_line(&mut String::new());
+    }
+}
+
 /// When output isn't a terminal, the bar is hidden: print a plain line every 5 seconds instead.
 fn report_periodically(bar: &ProgressBar, finished: &AtomicBool) {
     let mut ticks = 0;
@@ -122,15 +138,8 @@ fn report_periodically(bar: &ProgressBar, finished: &AtomicBool) {
         ticks += 1;
         if ticks % 50 == 0 && !finished.load(Ordering::Relaxed) {
             let (done, total) = (bar.position(), bar.length().unwrap_or(0));
-            let _ = writeln!(
-                io::stderr(),
-                "{}% {} / {}, {}/s, {}",
-                (done * 100).checked_div(total).unwrap_or(100),
-                BinaryBytes(done),
-                BinaryBytes(total),
-                BinaryBytes(bar.per_sec() as u64),
-                bar.message()
-            );
+            let line = text::progress(done, total, bar.per_sec() as u64, &bar.message());
+            let _ = writeln!(io::stderr(), "{line}");
         }
     }
 }

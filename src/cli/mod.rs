@@ -1,11 +1,12 @@
-//! The command-line interface: it reads the options, words and shows what `core` reports, and
-//! turns errors into exit codes. Everything between lancet and its user is here.
+//! The command-line interface, with everything between lancet and its user: `args` reads the
+//! options, `text` words what `core` reports, `console` shows it, and this module turns errors
+//! into exit codes.
 
 mod args;
-mod progress;
+mod console;
 mod text;
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -13,7 +14,7 @@ use clap::Parser;
 use crate::core::{self, Error, FolderSource, Options, ServerSource};
 use crate::platform;
 use args::{Args, to_command};
-use progress::Console;
+use console::Console;
 
 /// The exit code for command-line options that are wrong, which is also clap's.
 const USAGE: u8 = 2;
@@ -26,7 +27,7 @@ pub fn main() -> ExitCode {
         Err(e) => {
             let _ = e.print();
             if e.use_stderr() {
-                pause_if_own_console();
+                console::pause_if_own();
             }
             return ExitCode::from(u8::try_from(e.exit_code()).unwrap_or(USAGE));
         }
@@ -43,9 +44,8 @@ pub fn main() -> ExitCode {
     let Err(e) = core::run(to_command(args.command), &options, &console) else {
         return ExitCode::SUCCESS;
     };
-    // A closed output is ignored, as in `progress`.
-    let _ = writeln!(io::stderr(), "Error: {}", text::error(&e));
-    pause_if_own_console();
+    console.error(&e);
+    console::pause_if_own();
     match is_usage(&e) {
         true => ExitCode::from(USAGE),
         false => ExitCode::FAILURE,
@@ -63,15 +63,6 @@ fn is_usage(e: &Error) -> bool {
             ..
         } => *server_source == ServerSource::Given || *folder_source == FolderSource::Given,
         _ => false,
-    }
-}
-
-/// After an error, when lancet's window closes as it exits (started by double-clicking it or
-/// from a shortcut): keeps it open long enough to read the error.
-fn pause_if_own_console() {
-    if platform::console_is_own() {
-        let _ = write!(io::stderr(), "Press Enter to exit");
-        let _ = io::stdin().read_line(&mut String::new());
     }
 }
 

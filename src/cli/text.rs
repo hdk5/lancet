@@ -1,4 +1,4 @@
-//! All of lancet's wording, apart from the command line's help in `args`.
+//! The wording of `core`'s events, progress and errors.
 //!
 //! No message is put together by the rules of English grammar. A count goes after a label
 //! ("Deleted files: 1"), so it reads right for any number, and what's filled in is a value or a
@@ -6,6 +6,8 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+
+use indicatif::BinaryBytes;
 
 use crate::core::{
     Address, CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event,
@@ -188,9 +190,10 @@ pub fn event(event: &Event) -> (Kind, String) {
         ),
 
         Event::DeletedFile { path } => (Detail, format!("Deleted {path}")),
-        Event::Deleted { files, bytes: size } => {
-            (Info, format!("Deleted files: {files} ({})", bytes(*size)))
-        }
+        Event::Deleted { files, bytes } => (
+            Info,
+            format!("Deleted files: {files} ({})", BinaryBytes(*bytes)),
+        ),
 
         Event::Starting(command) => (Info, format!("Starting {}", command_line(command))),
         Event::NeedsElevation => (
@@ -207,6 +210,18 @@ pub fn event(event: &Event) -> (Kind, String) {
 /// How many files of a download are done, for the progress line.
 pub fn files_done(done: usize, total: usize) -> String {
     format!("files {done}/{total}")
+}
+
+/// The progress of a download as a plain line: the bytes done of `total`, the bytes per second,
+/// and [`files_done`].
+pub fn progress(done: u64, total: u64, per_second: u64, files_done: &str) -> String {
+    format!(
+        "{}% {} / {}, {}/s, {files_done}",
+        (done * 100).checked_div(total).unwrap_or(100),
+        BinaryBytes(done),
+        BinaryBytes(total),
+        BinaryBytes(per_second)
+    )
 }
 
 /// An error, after "Error: " or as the reason in another message.
@@ -267,9 +282,9 @@ pub fn error(e: &Error) -> String {
             free,
         } => format!(
             "not enough disk space: {} to download and {} to spare, {} free",
-            bytes(*download),
-            bytes(*margin),
-            bytes(*free)
+            BinaryBytes(*download),
+            BinaryBytes(*margin),
+            BinaryBytes(*free)
         ),
         Error::GameRunning => "The game is running; close it to update.".into(),
         Error::DamagedOffline(damage) => format!(
@@ -367,7 +382,9 @@ fn status_install(
 fn planned(download: &DownloadSize, free: Option<u64>, delete: usize) -> String {
     let mut lines = Vec::new();
     if download.files > 0 {
-        let free = free.map_or(String::new(), |n| format!(", free space: {}", bytes(n)));
+        let free = free.map_or(String::new(), |n| {
+            format!(", free space: {}", BinaryBytes(n))
+        });
         lines.push(format!("Download: {}{free}", download_size(download)));
     }
     if delete > 0 {
@@ -379,7 +396,7 @@ fn planned(download: &DownloadSize, free: Option<u64>, delete: usize) -> String 
 fn download_size(size: &DownloadSize) -> String {
     format!(
         "{} (files: {} of {})",
-        bytes(size.bytes),
+        BinaryBytes(size.bytes),
         size.files,
         size.total
     )
@@ -512,21 +529,6 @@ fn command_line(command: &[OsString]) -> String {
     words.join(" ")
 }
 
-/// A size in binary units, such as `3.61 GiB`.
-fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
-    if n < 1024 {
-        return format!("{n} B");
-    }
-    let mut value = n as f64 / 1024.0;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.2} {}", UNITS[unit])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,11 +540,13 @@ mod tests {
     use crate::core::{FailedDownload, FolderSource, split_words};
 
     #[test]
-    fn sizes() {
-        assert_eq!(bytes(0), "0 B");
-        assert_eq!(bytes(1023), "1023 B");
-        assert_eq!(bytes(2048), "2.00 KiB");
-        assert_eq!(bytes(3_879_295_689), "3.61 GiB");
+    fn plain_progress() {
+        let line = |done, total| progress(done, total, 2048, &files_done(1, 3));
+        assert_eq!(
+            line(1 << 20, 4 << 20),
+            "25% 1.00 MiB / 4.00 MiB, 2.00 KiB/s, files 1/3"
+        );
+        assert_eq!(line(0, 0), "100% 0 B / 0 B, 2.00 KiB/s, files 1/3");
     }
 
     #[test]
