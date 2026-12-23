@@ -1,20 +1,17 @@
-//! Everything that depends on the operating system, behind one interface: `windows` and `linux`
+//! Everything that depends on the operating system, behind one interface: `windows` and `unix`
 //! have the same functions, so the rest of lancet never checks which system it runs on.
 //!
 //! What's here answers a question or does a job. It knows nothing of `core` or `cli`.
 
 use std::path::Path;
 
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("lancet supports only Windows and Linux");
-
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(unix)]
+mod unix;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(target_os = "linux")]
-use linux as os;
+#[cfg(unix)]
+use unix as os;
 #[cfg(windows)]
 use windows as os;
 

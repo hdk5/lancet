@@ -1,4 +1,6 @@
-//! The Linux APIs lancet uses. The same functions as windows.rs.
+//! The Unix APIs lancet uses, with the same functions as `windows`. What's here should work on any
+//! Unix, but only Linux is built and tested. What differs between them is in a module for each
+//! system: how names of files compare, and what can be seen of running processes.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
@@ -9,6 +11,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use rustix::process::{getpid, getsid, setsid};
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("lancet supports only Windows and Linux");
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as os;
+
+pub use os::{file_key, is_inside};
 
 /// Whether the system runs Windows programs by itself, without Wine or Proton.
 pub const RUNS_WINDOWS_PROGRAMS: bool = false;
@@ -32,11 +44,6 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     let stat = rustix::fs::statvfs(dir).ok()?;
     // f_bavail leaves out the blocks reserved for root; blocks are f_frsize bytes.
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
-}
-
-/// What makes two paths of files the same file: the exact name, case included.
-pub fn file_key(path: &str) -> String {
-    path.to_owned()
 }
 
 /// Opens `path` and locks it with an advisory lock, which other lancet processes respect.
@@ -112,51 +119,27 @@ pub(super) fn exe_dirs(dir: PathBuf) -> Vec<PathBuf> {
     std::iter::once(dir).chain(resolved).collect()
 }
 
-/// Whether `path` is inside `dir`, compared by whole path segments.
-pub(super) fn is_inside(path: &Path, dir: &Path) -> bool {
-    path.starts_with(dir)
-}
-
 /// The process IDs and executables of running processes, as far as the current user may see
-/// them. A program run through Wine or Proton shows up as Wine's own executable, so the Linux path
+/// them. A program run through Wine or Proton shows up as Wine's own executable, so the Unix path
 /// of the Windows program it runs is listed for it too.
 pub(super) fn running_exes() -> Vec<(u32, PathBuf)> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
     let mut exes = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
-            continue;
-        };
-        let proc = entry.path();
-        if let Ok(exe) = fs::read_link(proc.join("exe")) {
-            exes.push((pid, exe));
-        }
-        if let Some(exe) = wine_exe(&proc) {
-            exes.push((pid, exe));
-        }
+    for pid in os::pids() {
+        let wine = os::first_arg(pid).and_then(|arg| wine_exe(&arg, |name| os::env_var(pid, name)));
+        exes.extend(os::exe(pid).into_iter().chain(wine).map(|exe| (pid, exe)));
     }
     exes
 }
 
-/// The Linux path of the Windows program the process in `proc` (a `/proc/<pid>` folder) runs
-/// through Wine. Wine shows it as the process's first argument, such as
-/// `Z:\home\deck\Games\Arknights_EN\Arknights.exe`; the drive is a link in the process's Wine
-/// prefix (`$WINEPREFIX`, or else `~/.wine`): `dosdevices/z:` links to `/`.
-fn wine_exe(proc: &Path) -> Option<PathBuf> {
-    let cmdline = fs::read(proc.join("cmdline")).ok()?;
-    let first = cmdline.split(|&b| b == 0).next()?;
-    let (drive, rest) = windows_path(first)?;
-    let environ = fs::read(proc.join("environ")).ok()?;
-    let var = |name: &str| {
-        let key = [name.as_bytes(), b"="].concat();
-        environ
-            .split(|&b| b == 0)
-            .find_map(|entry| entry.strip_prefix(key.as_slice()))
-            .map(|value| PathBuf::from(OsStr::from_bytes(value)))
-    };
-    let prefix = var("WINEPREFIX").or_else(|| var("HOME").map(|home| home.join(".wine")))?;
+/// The Unix path of the Windows program a process runs through Wine. Wine shows it as the
+/// process's first argument, `arg`, such as `Z:\home\deck\Games\Arknights_EN\Arknights.exe`; the
+/// drive is a link in the process's Wine prefix (`$WINEPREFIX`, or else `~/.wine`):
+/// `dosdevices/z:` links to `/`. `var` reads the process's environment.
+fn wine_exe(arg: &OsStr, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let (drive, rest) = windows_path(arg.as_bytes())?;
+    let prefix = var("WINEPREFIX")
+        .map(PathBuf::from)
+        .or_else(|| var("HOME").map(|home| Path::new(&home).join(".wine")))?;
     let devices = prefix.join("dosdevices");
     // A relative link, such as c: to ../drive_c, is relative to dosdevices.
     let root = devices.join(fs::read_link(devices.join(format!("{drive}:"))).ok()?);
@@ -224,16 +207,6 @@ mod tests {
     }
 
     #[test]
-    fn detached_programs_lead_their_own_session() {
-        // Field 6 of /proc/self/stat is the session ID; the shell's own PID if it leads one.
-        let check = r#"read -r _ _ _ _ _ sid _ < /proc/self/stat; [ "$sid" = "$$" ]"#;
-        let status = detach(Command::new("sh").args(["-c", check]))
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-
-    #[test]
     fn windows_paths() {
         assert_eq!(windows_path(b"Z:\\a\\b"), Some(('z', &b"a\\b"[..])));
         assert_eq!(windows_path(b"c:\\"), Some(('c', &b""[..])));
@@ -244,39 +217,48 @@ mod tests {
 
     #[test]
     fn wine_programs_found_through_their_prefix() {
-        // A stand-in for /proc/<pid> of a Wine process, and its prefix.
+        // A stand-in for a Wine prefix.
         let dir = std::env::temp_dir().join(format!("lancet-test-{}-wine", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let proc = dir.join("proc");
         let prefix = dir.join("pfx");
-        fs::create_dir_all(&proc).unwrap();
         fs::create_dir_all(prefix.join("dosdevices")).unwrap();
         fs::create_dir_all(prefix.join("drive_c")).unwrap();
         symlink("/", prefix.join("dosdevices/z:")).unwrap();
         symlink("../drive_c", prefix.join("dosdevices/c:")).unwrap();
-        let environ = format!("A=1\0WINEPREFIX={}\0B=2\0", prefix.display());
-        fs::write(proc.join("environ"), environ).unwrap();
 
-        let run = |cmdline: &str| {
-            fs::write(proc.join("cmdline"), cmdline).unwrap();
-            wine_exe(&proc)
+        let run = |arg: &str| {
+            wine_exe(OsStr::new(arg), |name| {
+                (name == "WINEPREFIX").then(|| prefix.clone().into())
+            })
         };
         assert_eq!(
-            run("Z:\\home\\deck\\Arknights_EN\\Arknights.exe\0-popupwindow\0"),
+            run("Z:\\home\\deck\\Arknights_EN\\Arknights.exe"),
             Some(PathBuf::from("/home/deck/Arknights_EN/Arknights.exe"))
         );
         assert_eq!(
-            run("C:\\windows\\system32\\services.exe\0"),
+            run("C:\\windows\\system32\\services.exe"),
             Some(prefix.join("dosdevices/../drive_c/windows/system32/services.exe"))
         );
         // Not a Windows path, or a drive the prefix doesn't have.
-        assert_eq!(run("/usr/bin/sleep\0"), None);
-        assert_eq!(run("Q:\\x.exe\0"), None);
+        assert_eq!(run("/usr/bin/sleep"), None);
+        assert_eq!(run("Q:\\x.exe"), None);
+        // A running process that looks like Wine's: a shell waiting for input that never comes.
+        let mut game = Command::new("sh")
+            .arg0("Z:\\opt\\game.exe")
+            .args(["-c", "read -r _"])
+            .env("WINEPREFIX", &prefix)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let exes = running_exes();
+        game.kill().unwrap();
+        game.wait().unwrap();
+        assert!(exes.contains(&(game.id(), "/opt/game.exe".into())));
         // Without WINEPREFIX, ~/.wine.
-        fs::write(proc.join("environ"), format!("HOME={}\0", dir.display())).unwrap();
         fs::rename(&prefix, dir.join(".wine")).unwrap();
+        let home = |name: &str| (name == "HOME").then(|| dir.clone().into());
         assert_eq!(
-            run("Z:\\opt\\game.exe\0"),
+            wine_exe(OsStr::new("Z:\\opt\\game.exe"), home),
             Some(PathBuf::from("/opt/game.exe"))
         );
         fs::remove_dir_all(&dir).unwrap();
