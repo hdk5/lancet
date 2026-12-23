@@ -4,9 +4,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::core::api::{
-    GameConfig, Release, api_get, fetch_file_list, fetch_manifest, read_launcher_version,
-};
+use crate::core::api::{Api, GameConfig, Release};
 use crate::core::commit::{delete_files, replace_files};
 use crate::core::download::{download_all, tmp_path};
 use crate::core::error::{Error, FileAction, FileList, Result, file_error};
@@ -64,7 +62,6 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     };
     let path = path.as_deref();
     let (server, source) = choose_server(options.server, path, &cwd, locale.as_deref());
-    let client = crate::core::api::client();
     let folder = install_folder(path, &cwd, server, report);
     check_folder(&folder, server, &source)?;
     let (dir, state) = (&folder.dir, folder.state);
@@ -78,7 +75,7 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     let found = state.is_some();
 
     if let Command::Status = command {
-        return status(&client, server, &source, &folder, report);
+        return status(server, &source, &folder, report);
     }
     report.event(Event::Chosen {
         server,
@@ -92,18 +89,16 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     if writes && found {
         lock::hold(dir)?;
     }
-    // launch --offline never contacts the server, not even the launcher feed. The first request
-    // comes only now, so a slow one doesn't leave the window empty.
-    if !matches!(command, Command::Launch { offline: true }) {
-        read_launcher_version(&client, server, report);
-    }
+    // Makes the first request, so only after the event above: a slow one doesn't leave the window
+    // empty. An offline launch never gets here.
+    let connect = || Api::connect(server, report);
     match command {
         Command::Default => {
-            install_or_update(&client, server, dir, state, true, report)?;
+            install_or_update(&connect(), dir, state, true, report)?;
             launch_installed(dir, server, how, report)
         }
-        Command::Install => install_or_update(&client, server, dir, state, false, report),
-        Command::Update if found => install_or_update(&client, server, dir, state, false, report),
+        Command::Install => install_or_update(&connect(), dir, state, false, report),
+        Command::Update if found => install_or_update(&connect(), dir, state, false, report),
         Command::Launch { offline: true } if found => {
             let damage = match state {
                 Some(State::Complete) => damaged(dir),
@@ -115,10 +110,10 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
             launch_installed(dir, server, how, report)
         }
         Command::Launch { offline: false } if found => {
-            install_or_update(&client, server, dir, state, true, report)?;
+            install_or_update(&connect(), dir, state, true, report)?;
             launch_installed(dir, server, how, report)
         }
-        Command::Verify if found => verify(&client, server, dir, report),
+        Command::Verify if found => verify(&connect(), dir, report),
         Command::Update | Command::Launch { .. } | Command::Verify => Err(Error::NotInstalled {
             server,
             dir: dir.clone(),
@@ -132,15 +127,14 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
 /// started next: an install that's up to date gets the pre-launch check, and if the server
 /// can't be reached, the install is started as it is.
 fn install_or_update(
-    client: &ureq::Agent,
-    server: Server,
+    api: &Api,
     dir: &Path,
     state: Option<State>,
     launching: bool,
     report: &dyn Report,
 ) -> Result<()> {
-    let installed = metadata::installed(dir, server.tag()).map(|i| i.version);
-    let game: GameConfig = match api_get(client, server, "/api/launcher/game/config", report) {
+    let installed = metadata::installed(dir, api.server.tag()).map(|i| i.version);
+    let game = match api.game_config() {
         Ok(game) => game,
         Err(e) if launching && installed.is_some() => {
             report.event(Event::NoUpdateCheck(&e));
@@ -151,6 +145,7 @@ fn install_or_update(
         }
         Err(e) => return Err(e),
     };
+    let server = api.server;
     let latest = &game.game_latest_version;
     let mut full = false;
     match (state, &installed) {
@@ -180,30 +175,23 @@ fn install_or_update(
             version: latest,
         }),
     }
-    update(client, server, &game, dir, full, report)
+    update(api, &game, dir, full, report)
 }
 
 /// Installs the latest version into `dir`, or updates the install there.
 /// With `full`, for an incomplete install, every file is planned for download as `verify` does;
 /// the skip rule keeps the ones already correct.
-fn update(
-    client: &ureq::Agent,
-    server: Server,
-    game: &GameConfig,
-    dir: &Path,
-    full: bool,
-    report: &dyn Report,
-) -> Result<()> {
-    let release = fetch_manifest(client, server, game, report)?;
+fn update(api: &Api, game: &GameConfig, dir: &Path, full: bool, report: &dyn Report) -> Result<()> {
+    let release = api.release(game)?;
     let files = latest_files(&release)?;
-    let old = old_list(client, server, game, &files, dir, report)?;
+    let old = old_list(api, game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
     if full {
         plan.download = files.iter().collect();
     }
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
-    apply(client, server, game, &release, &plan, dir, report)?;
+    apply(api, game, &release, &plan, dir, report)?;
     report.event(Event::Done);
     Ok(())
 }
@@ -266,8 +254,7 @@ fn size_of(files: &[&GameFile], total: usize, dir: &Path) -> DownloadSize {
 /// local entries with a valid `vc`. Empty if neither gives anything: then nothing is deleted.
 /// `latest` is the file list of the version in `game`. A list with a bad path is an error.
 fn old_list(
-    client: &ureq::Agent,
-    server: Server,
+    api: &Api,
     game: &GameConfig,
     latest: &[GameFile],
     dir: &Path,
@@ -283,7 +270,7 @@ fn old_list(
         return Ok(latest.to_vec());
     }
     report.event(Event::GettingFileList { version: &version });
-    match fetch_file_list(client, server, &version, &basis, report) {
+    match api.file_list(&version, &basis) {
         Ok(manifest) => game_files(&manifest.file).map_err(|error| Error::FileList {
             list: FileList::Version(version),
             error,
@@ -322,13 +309,14 @@ fn check_space(size: u64, free: Option<u64>) -> Result<()> {
 /// `lancet verify`: plans every file of the latest version for download. The skip
 /// rule hashes each one and only downloads those that are missing or damaged. An outdated
 /// install is updated on the way, as `update` would, and says so.
-fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report) -> Result<()> {
-    let game: GameConfig = api_get(client, server, "/api/launcher/game/config", report)?;
+fn verify(api: &Api, dir: &Path, report: &dyn Report) -> Result<()> {
+    let server = api.server;
+    let game = api.game_config()?;
     let latest = &game.game_latest_version;
     let outdated = metadata::installed(dir, server.tag())
         .map(|i| i.version)
         .filter(|v| version_cmp(v, latest) == CmpOrdering::Less);
-    let release = fetch_manifest(client, server, &game, report)?;
+    let release = api.release(&game)?;
     let files = latest_files(&release)?;
     report.event(Event::Verifying {
         server,
@@ -336,12 +324,12 @@ fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report)
         to: latest,
         files: files.len(),
     });
-    let old = old_list(client, server, &game, &files, dir, report)?;
+    let old = old_list(api, &game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
     plan.download = files.iter().collect();
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
-    let downloaded = apply(client, server, &game, &release, &plan, dir, report)?;
+    let downloaded = apply(api, &game, &release, &plan, dir, report)?;
     report.event(Event::Verified {
         files: files.len(),
         downloaded,
@@ -352,7 +340,6 @@ fn verify(client: &ureq::Agent, server: Server, dir: &Path, report: &dyn Report)
 
 /// `lancet status`.
 fn status(
-    client: &ureq::Agent,
     server: Server,
     source: &ServerSource,
     folder: &Folder,
@@ -367,8 +354,8 @@ fn status(
         installed: installed.as_deref(),
     });
 
-    read_launcher_version(client, server, report);
-    let game = match api_get::<GameConfig>(client, server, "/api/launcher/game/config", report) {
+    let api = Api::connect(server, report);
+    let game = match api.game_config() {
         Ok(game) => game,
         Err(e) => {
             report.event(Event::StatusNoLatest(&e));
@@ -385,9 +372,9 @@ fn status(
     if up_to_date {
         return Ok(());
     }
-    let release = fetch_manifest(client, server, &game, report)?;
+    let release = api.release(&game)?;
     let files = latest_files(&release)?;
-    let old = old_list(client, server, &game, &files, dir, report)?;
+    let old = old_list(&api, &game, &files, dir, report)?;
     let plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
     let size = size_of(&likely, files.len(), dir);
@@ -398,15 +385,14 @@ fn status(
 /// Carries out a plan: downloads, then replaces and deletes files and writes the metadata files.
 /// Returns how many files were downloaded rather than found in place.
 fn apply(
-    client: &ureq::Agent,
-    server: Server,
+    api: &Api,
     game: &GameConfig,
     release: &Release,
     plan: &Plan,
     dir: &Path,
     report: &dyn Report,
 ) -> Result<usize> {
-    let tag = server.tag();
+    let tag = api.server.tag();
     fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
     lock::hold(dir)?;
     if game_running(dir) {
@@ -419,7 +405,14 @@ fn apply(
     if metadata::state(dir, tag).is_none() {
         metadata::write_manifest(dir, tag, game, &manifest.file)?;
     }
-    download_all(client, cdn, &manifest.source, &plan.download, dir, report)?;
+    download_all(
+        &api.client,
+        cdn,
+        &manifest.source,
+        &plan.download,
+        dir,
+        report,
+    )?;
     // Files the skip rule found in place have no .tmp.
     let downloaded = plan
         .download
@@ -520,17 +513,9 @@ mod tests {
         let plan = plan(&files, &old, &dir);
         assert_eq!(plan.download.len(), 2);
 
-        let client = crate::core::api::test_client();
-        let downloaded = apply(
-            &client,
-            Server::EN,
-            &game,
-            &release,
-            &plan,
-            &dir,
-            &Recorder::default(),
-        )
-        .unwrap();
+        let report = Recorder::default();
+        let api = Api::for_tests(Server::EN, &report);
+        let downloaded = apply(&api, &game, &release, &plan, &dir, &report).unwrap();
         assert_eq!(downloaded, 2);
         assert_eq!(fs::read(dir.join("sub/a.bin")).unwrap(), b"a.bin");
         assert_eq!(fs::read(dir.join("b.bin")).unwrap(), b"b.bin");
@@ -563,16 +548,7 @@ mod tests {
         let old = game_files(&metadata::old_files(&dir)).unwrap();
         let plan = super::plan(&files, &old, &dir);
         assert!(plan.download.is_empty() && plan.delete.is_empty());
-        apply(
-            &client,
-            Server::EN,
-            &game,
-            &release,
-            &plan,
-            &dir,
-            &Recorder::default(),
-        )
-        .unwrap();
+        apply(&api, &game, &release, &plan, &dir, &report).unwrap();
         let installed = metadata::installed(&dir, "Arknights_EN").unwrap();
         assert_eq!(installed.version, "043.0.0");
         lock::release(&dir);
@@ -606,18 +582,10 @@ mod tests {
         };
         let files = game_files(&release.manifest.file).unwrap();
         let plan = plan(&files, &[], &dir);
-        let client = crate::core::api::test_client();
+        let report = Recorder::default();
+        let api = Api::for_tests(Server::EN, &report);
         let game = test_game();
-        apply(
-            &client,
-            Server::EN,
-            &game,
-            &release,
-            &plan,
-            &dir,
-            &Recorder::default(),
-        )
-        .unwrap_err();
+        apply(&api, &game, &release, &plan, &dir, &report).unwrap_err();
         // The next run finds an incomplete install, and resumes it.
         assert_eq!(
             metadata::state(&dir, "Arknights_EN"),

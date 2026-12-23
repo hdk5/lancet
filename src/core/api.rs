@@ -1,6 +1,5 @@
 //! The launcher API: signed requests and what they return.
 
-use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,9 +29,6 @@ const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(
 /// No further attempt starts this long after the first one: when connecting takes until its
 /// timeout, one more attempt is enough.
 const RETRY_FOR: Duration = Duration::from_secs(20);
-
-/// The official launcher's current version, once read from its update feed.
-static LAUNCHER_VERSION: OnceLock<String> = OnceLock::new();
 
 /// What the official launcher sends: its requests go through axios 1.5.0 in Node.
 const USER_AGENT: &str = "axios/1.5.0";
@@ -136,56 +132,133 @@ pub struct FileEntry {
     pub size: String,
 }
 
-/// The CDN hosts and the file list of the version in `game`.
-pub fn fetch_manifest(
-    client: &ureq::Agent,
-    server: Server,
-    game: &GameConfig,
-    report: &dyn Report,
-) -> Result<Release> {
-    let cdn: Cdn = api_get(
-        client,
-        server,
-        "/api/launcher/advanced/game/download/cdn",
-        report,
-    )?;
-    require_https(Address::Cdn, &cdn.primary_cdn)?;
-    require_https(Address::BackupCdn, &cdn.back_up_cdn)?;
-    let manifest = fetch_file_list(
-        client,
-        server,
-        &game.game_latest_version,
-        &game.game_latest_file_path,
-        report,
-    )?;
-    Ok(Release { cdn, manifest })
+/// The launcher API of one server.
+pub struct Api<'a> {
+    /// Also downloads files from the CDNs.
+    pub client: ureq::Agent,
+    pub server: Server,
+    /// The official launcher's version, sent in signed requests as the official launcher does.
+    launcher_version: String,
+    report: &'a dyn Report,
 }
 
-/// The file list of a version, given by its version and `basis` (`game_latest_file_path`).
-pub fn fetch_file_list(
-    client: &ureq::Agent,
-    server: Server,
-    version: &str,
-    basis: &str,
-    report: &dyn Report,
-) -> Result<Manifest> {
-    // Both may come from the local manifest.json, so ureq encodes them: a `&`, `#` or space must
-    // stay part of the value.
-    let query = [("version", version), ("file_path", basis)];
-    let path = "/api/launcher/game/config/json";
-    let manifest_url: ManifestUrl = api_get_query(client, server, path, &query, report)?;
-    // A version the server doesn't know gets a reply without a URL, not an error.
-    if manifest_url.url.is_empty() {
-        return Err(Error::NoFileList {
-            version: version.into(),
-        });
+impl<'a> Api<'a> {
+    /// Gets ready for requests to `server`: reads the official launcher's current version from its
+    /// update feed. If the feed can't be read, requests carry `FALLBACK_LAUNCHER_VERSION`.
+    pub fn connect(server: Server, report: &'a dyn Report) -> Self {
+        let client = agent(true);
+        let url = server.launcher_feed();
+        let version = read_feed(&client, url)
+            .map_err(FeedError::Request)
+            .and_then(|feed| feed_version(&feed).ok_or(FeedError::NoVersion));
+        match &version {
+            Ok(version) => report.event(Event::LauncherVersion { version, url }),
+            Err(error) => report.event(Event::NoLauncherVersion {
+                url,
+                fallback: FALLBACK_LAUNCHER_VERSION,
+                error,
+            }),
+        }
+        Api {
+            client,
+            server,
+            launcher_version: version.unwrap_or_else(|_| FALLBACK_LAUNCHER_VERSION.into()),
+            report,
+        }
     }
-    require_https(Address::FileList, &manifest_url.url)?;
-    let manifest = with_retries(report, || {
-        let mut response = client.get(&manifest_url.url).call()?;
-        Ok(response.body_mut().read_json()?)
-    })?;
-    Ok(manifest)
+
+    /// An API that reads no feed, with a client that can also use the plain-HTTP servers tests run
+    /// on this computer.
+    #[cfg(test)]
+    pub fn for_tests(server: Server, report: &'a dyn Report) -> Self {
+        Api {
+            client: test_client(),
+            server,
+            launcher_version: FALLBACK_LAUNCHER_VERSION.into(),
+            report,
+        }
+    }
+
+    /// The latest version, and how to start it.
+    pub fn game_config(&self) -> Result<GameConfig> {
+        self.get("/api/launcher/game/config", &[])
+    }
+
+    /// What's needed to download the version in `game`.
+    pub fn release(&self, game: &GameConfig) -> Result<Release> {
+        let cdn: Cdn = self.get("/api/launcher/advanced/game/download/cdn", &[])?;
+        require_https(Address::Cdn, &cdn.primary_cdn)?;
+        require_https(Address::BackupCdn, &cdn.back_up_cdn)?;
+        let manifest = self.file_list(&game.game_latest_version, &game.game_latest_file_path)?;
+        Ok(Release { cdn, manifest })
+    }
+
+    /// The file list of a version, given by its version and `basis` (`game_latest_file_path`).
+    pub fn file_list(&self, version: &str, basis: &str) -> Result<Manifest> {
+        // Both may come from the local manifest.json, so ureq encodes them: a `&`, `#` or space
+        // must stay part of the value.
+        let query = [("version", version), ("file_path", basis)];
+        let manifest_url: ManifestUrl = self.get("/api/launcher/game/config/json", &query)?;
+        // A version the server doesn't know gets a reply without a URL, not an error.
+        if manifest_url.url.is_empty() {
+            return Err(Error::NoFileList {
+                version: version.into(),
+            });
+        }
+        require_https(Address::FileList, &manifest_url.url)?;
+        let manifest = with_retries(self.report, || {
+            let mut response = self.client.get(&manifest_url.url).call()?;
+            Ok(response.body_mut().read_json()?)
+        })?;
+        Ok(manifest)
+    }
+
+    /// GET an API endpoint and unwrap its `{code, msg, data}` envelope. ureq encodes the `query`.
+    fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
+        let url = format!("{}{path}", self.server.api());
+        let data = with_retries(self.report, || self.request(&url, query))?;
+        Ok(data)
+    }
+
+    /// One attempt at an API request.
+    fn request<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, RequestError> {
+        // An HTTP error status may still carry the envelope, with the server's message.
+        let mut response = self
+            .client
+            .get(url)
+            .query_pairs(query.iter().copied())
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header(
+                "Authorization",
+                auth_header(self.server.tag(), &self.launcher_version, unix_time()),
+            )
+            .call()?;
+        let status = response.status();
+        let problem = match response.body_mut().read_json() {
+            Ok(reply) => match unwrap_reply(reply) {
+                Ok(data) => return Ok(data),
+                Err(problem) => problem,
+            },
+            Err(e) => ReplyProblem::Unreadable(e),
+        };
+        Err(RequestError::Reply {
+            url: url.into(),
+            status,
+            problem,
+        })
+    }
+}
+
+/// A client that can also use the plain-HTTP servers tests run on this computer.
+#[cfg(test)]
+pub fn test_client() -> ureq::Agent {
+    agent(false)
 }
 
 /// Runs `request`, and again after each of `RETRY_WAITS` if it fails in a way that may pass, with
@@ -256,22 +329,12 @@ fn require_https(address: Address, url: &str) -> Result<()> {
     Ok(())
 }
 
-/// The HTTP client for the API and the CDNs: HTTPS only, redirects included, since files are
-/// only checked with CRC-64 (see [`require_https`]). No limit on a whole request,
+/// The HTTP client for the API and the CDNs: with `https_only`, HTTPS only, redirects included,
+/// since files are only checked with CRC-64 (see [`require_https`]). No limit on a whole request,
 /// since large files take minutes, but 15 seconds to connect, and an attempt fails when no
 /// data arrives for 30 seconds. TLS is rustls everywhere; the system checks certificates (the
 /// certificate store on Windows, the CA certificates on Linux), so trusted proxies keep working.
 /// Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
-pub fn client() -> ureq::Agent {
-    agent(true)
-}
-
-/// [`client`], but also for the plain-HTTP servers tests run on this computer.
-#[cfg(test)]
-pub fn test_client() -> ureq::Agent {
-    agent(false)
-}
-
 fn agent(https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(https_only)
@@ -286,63 +349,6 @@ fn agent(https_only: bool) -> ureq::Agent {
         )
         .build()
         .into()
-}
-
-/// GET an API endpoint and unwrap its `{code, msg, data}` envelope.
-pub fn api_get<T: DeserializeOwned>(
-    client: &ureq::Agent,
-    server: Server,
-    path: &str,
-    report: &dyn Report,
-) -> Result<T> {
-    api_get_query(client, server, path, &[], report)
-}
-
-/// [`api_get`] with query parameters, which ureq encodes.
-fn api_get_query<T: DeserializeOwned>(
-    client: &ureq::Agent,
-    server: Server,
-    path: &str,
-    query: &[(&str, &str)],
-    report: &dyn Report,
-) -> Result<T> {
-    let url = format!("{}{path}", server.api());
-    let data = with_retries(report, || api_request(client, server, &url, query))?;
-    Ok(data)
-}
-
-/// One attempt at an API request.
-fn api_request<T: DeserializeOwned>(
-    client: &ureq::Agent,
-    server: Server,
-    url: &str,
-    query: &[(&str, &str)],
-) -> Result<T, RequestError> {
-    // An HTTP error status may still carry the envelope, with the server's message.
-    let mut response = client
-        .get(url)
-        .query_pairs(query.iter().copied())
-        .config()
-        .http_status_as_error(false)
-        .build()
-        .header(
-            "Authorization",
-            auth_header(server.tag(), launcher_version(), unix_time()),
-        )
-        .call()?;
-    let status = response.status();
-    let problem = match response.body_mut().read_json() {
-        Ok(reply) => match unwrap_reply(reply) {
-            Ok(data) => return Ok(data),
-            Err(problem) => problem,
-        },
-        Err(e) => ReplyProblem::Unreadable(e),
-    };
-    Err(RequestError::Reply {
-        url: url.into(),
-        status,
-        problem,
-    })
 }
 
 /// The `data` of a reply, or what's wrong with it: `code` is checked before `data` is read
@@ -365,27 +371,6 @@ fn unix_time() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-/// Reads the official launcher's current version from its update feed for `server`, to send
-/// in signed requests as the official launcher does. If the feed can't be
-/// read, requests carry `FALLBACK_LAUNCHER_VERSION`.
-pub fn read_launcher_version(client: &ureq::Agent, server: Server, report: &dyn Report) {
-    let url = server.launcher_feed();
-    let version = read_feed(client, url)
-        .map_err(FeedError::Request)
-        .and_then(|feed| feed_version(&feed).ok_or(FeedError::NoVersion));
-    match version {
-        Ok(version) => {
-            let version = LAUNCHER_VERSION.get_or_init(|| version);
-            report.event(Event::LauncherVersion { version, url });
-        }
-        Err(error) => report.event(Event::NoLauncherVersion {
-            url,
-            fallback: FALLBACK_LAUNCHER_VERSION,
-            error: &error,
-        }),
-    }
 }
 
 /// The text of the update feed at `url`, if it arrives within [`FEED_TIMEOUT`].
@@ -411,12 +396,6 @@ fn feed_version(feed: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
     ok.then(|| value.to_string())
-}
-
-fn launcher_version() -> &'static str {
-    LAUNCHER_VERSION
-        .get()
-        .map_or(FALLBACK_LAUNCHER_VERSION, String::as_str)
 }
 
 /// The signed `Authorization` header. All requests are GETs, so the signed body is empty.
@@ -477,9 +456,8 @@ mod tests {
         let get = |responses| {
             let (url, server) = serve(responses);
             let report = Recorder::default();
-            let result = with_retries(&report, || {
-                api_request::<Cdn>(&test_client(), Server::EN, &url, &[])
-            });
+            let api = Api::for_tests(Server::EN, &report);
+            let result = with_retries(&report, || api.request::<Cdn>(&url, &[]));
             // The server ends once every response is sent: each was asked for.
             let requests = server.join().unwrap().len();
             assert_eq!(report.request_retries(), requests - 1);
@@ -519,7 +497,7 @@ mod tests {
             );
         }
         // The client itself refuses plain HTTP, redirects included, before connecting.
-        let err = client().get("http://127.0.0.1:1/").call().unwrap_err();
+        let err = agent(true).get("http://127.0.0.1:1/").call().unwrap_err();
         assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err}");
     }
 
@@ -562,7 +540,7 @@ mod tests {
         if std::env::var_os("LANCET_LIVE_TESTS").is_none() {
             return;
         }
-        let client = client();
+        let client = agent(true);
         for server in Server::ALL {
             let feed = client
                 .get(server.launcher_feed())

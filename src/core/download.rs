@@ -682,23 +682,17 @@ mod tests {
     /// Runs only when `LANCET_LIVE_TESTS` is set, since it needs the network.
     #[test]
     fn live_download() {
-        use crate::core::api::{GameConfig, api_get, fetch_manifest};
+        use crate::core::api::Api;
         use crate::core::plan::game_files;
         use crate::core::server::Server;
 
         if std::env::var_os("LANCET_LIVE_TESTS").is_none() {
             return;
         }
-        let client = crate::core::api::test_client();
         for server in Server::ALL {
-            let game: GameConfig = api_get(
-                &client,
-                server,
-                "/api/launcher/game/config",
-                &Recorder::default(),
-            )
-            .unwrap();
-            let release = fetch_manifest(&client, server, &game, &Recorder::default()).unwrap();
+            let report = Recorder::default();
+            let api = Api::connect(server, &report);
+            let release = api.release(&api.game_config().unwrap()).unwrap();
             let files = game_files(&release.manifest.file).unwrap();
             let file = files
                 .iter()
@@ -710,9 +704,8 @@ mod tests {
                 .unwrap()
                 .to_path_buf();
             let source = &release.manifest.source;
-            let report = Recorder::default();
             let go = AtomicBool::new(false);
-            download(&client, &release.cdn, source, file, &dir, &go, &report).unwrap();
+            download(&api.client, &release.cdn, source, file, &dir, &go, &report).unwrap();
             assert_eq!(report.bytes(), file.size, "{} {}", server.name(), file.path);
             fs::remove_dir_all(&dir).unwrap();
         }
