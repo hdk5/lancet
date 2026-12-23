@@ -5,7 +5,7 @@
 //! label of its own, never a verb or an article: a message that varies more is written out whole.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR_STR, Path};
 
 use indicatif::BinaryBytes;
 
@@ -144,20 +144,27 @@ pub fn event(event: &Event) -> (Kind, String) {
             (Info, text)
         }
 
-        Event::AlreadyInPlace { path } => (Detail, format!("{path}: already in place")),
-        Event::Downloading { path, url } => (Detail, format!("{path}: downloading {url}")),
+        Event::AlreadyInPlace { path } => (Detail, format!("{}: already in place", shown(path))),
+        Event::Downloading { path, url } => (Detail, format!("{}: downloading {url}", shown(path))),
         Event::PartialTooBig { path } => (
             Detail,
-            format!("{path}: the .tmp is too big; starting over"),
+            format!("{}: the .tmp is too big; starting over", shown(path)),
         ),
-        Event::CantResume { path } => (Detail, format!("{path}: can't resume; starting over")),
+        Event::CantResume { path } => (
+            Detail,
+            format!("{}: can't resume; starting over", shown(path)),
+        ),
         Event::DownloadFailed {
             path,
             attempt,
             error,
         } => (
             DetailWarning,
-            format!("{path} (attempt {attempt}): {}", download_error(error)),
+            format!(
+                "{} (attempt {attempt}): {}",
+                shown(path),
+                download_error(error)
+            ),
         ),
         Event::RetryingDownloads {
             files,
@@ -168,7 +175,7 @@ pub fn event(event: &Event) -> (Kind, String) {
             format!("Retrying failed downloads: {files} (round {round} of {rounds})"),
         ),
 
-        Event::DeletedFile { path } => (Detail, format!("Deleted {path}")),
+        Event::DeletedFile { path } => (Detail, format!("Deleted {}", shown(path))),
         Event::Deleted { files, bytes } => (
             Info,
             format!("Deleted files: {files} ({})", BinaryBytes(*bytes)),
@@ -275,7 +282,7 @@ pub fn error(e: &Error) -> String {
             let list: Vec<String> = failed
                 .iter()
                 .take(FAILED_SHOWN)
-                .map(|f| format!("  {}: {}", f.path, download_error(&f.error)))
+                .map(|f| format!("  {}: {}", shown(&f.path), download_error(&f.error)))
                 .collect();
             format!(
                 "failed downloads: {}; run lancet again to retry:\n{}",
@@ -406,6 +413,11 @@ fn wrong_server(dir: &Path, tag: &str, server: Server, source: &ServerSource) ->
         server.name(),
         server_source(source)
     )
+}
+
+/// The path of one of the game's files, with the system's separator.
+fn shown(path: &str) -> String {
+    path.replace('/', MAIN_SEPARATOR_STR)
 }
 
 fn file_error(e: &FileError) -> String {
@@ -745,7 +757,7 @@ mod tests {
     #[test]
     fn failed_downloads() {
         let failed = (0..FAILED_SHOWN + 2).map(|i| FailedDownload {
-            path: format!("f{i}"),
+            path: format!("a/f{i}"),
             error: DownloadError::Size {
                 url: "https://c/f".into(),
                 expected: 2,
@@ -757,7 +769,7 @@ mod tests {
         assert_eq!(lines[0], "failed downloads: 12; run lancet again to retry:");
         assert_eq!(
             lines[1],
-            "  f0: size mismatch for https://c/f: expected 2, got 1"
+            format!("  a{MAIN_SEPARATOR_STR}f0: size mismatch for https://c/f: expected 2, got 1")
         );
         assert_eq!(lines.len(), 1 + FAILED_SHOWN);
     }

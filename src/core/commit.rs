@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::core::download::tmp_path;
 use crate::core::error::{FileAction, FileError, file_error};
-use crate::core::plan::GameFile;
+use crate::core::plan::{GameFile, disk_path};
 use crate::core::report::{Event, Report};
 use crate::platform::{clear_readonly, held_open};
 
@@ -20,7 +20,7 @@ const RETRY_FOR: Duration = Duration::from_secs(10);
 /// `.tmp` were found already in place by the skip rule.
 pub fn replace_files(dir: &Path, files: &[&GameFile]) -> Result<(), FileError> {
     for file in files {
-        let target = dir.join(&file.path);
+        let target = disk_path(dir, &file.path);
         let tmp = tmp_path(&target);
         if !tmp.exists() && target.exists() {
             continue;
@@ -50,18 +50,18 @@ pub fn delete_files(
 ) -> Result<(), FileError> {
     let mut deleted = Vec::new();
     for path in delete {
-        if let Some(size) = remove_file(&dir.join(path))? {
+        if let Some(size) = remove_file(&disk_path(dir, path))? {
             deleted.push((path.clone(), size));
         }
     }
     for path in known {
-        let tmp = tmp_path(&dir.join(path));
+        let tmp = tmp_path(&disk_path(dir, path));
         if let Some(size) = remove_file(&tmp)? {
             deleted.push((format!("{path}.tmp"), size));
         }
     }
     for (path, _) in &deleted {
-        remove_empty_folders(dir, &dir.join(path));
+        remove_empty_folders(dir, &disk_path(dir, path));
     }
     if !deleted.is_empty() {
         for (path, _) in &deleted {
@@ -128,11 +128,6 @@ mod tests {
 
     use crate::core::test_util::{Recorder, test_target};
 
-    /// `path` with the system's separator.
-    fn sep(path: &str) -> String {
-        path.replace('/', std::path::MAIN_SEPARATOR_STR)
-    }
-
     #[test]
     fn deleting() {
         let dir = test_target("delete").parent().unwrap().to_path_buf();
@@ -149,8 +144,8 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(dir.join("c/x"), permissions).unwrap();
 
-        let delete = [sep("a/b/x"), sep("c/x"), sep("not/there")];
-        let known = [sep("c/new"), sep("c/keep")];
+        let delete = ["a/b/x", "c/x", "not/there"].map(String::from);
+        let known = ["c/new", "c/keep"].map(String::from);
         delete_files(&dir, &delete, &known, &Recorder::default()).unwrap();
         assert!(!dir.join("a").exists(), "emptied folders deleted");
         assert!(!dir.join("c/x").exists(), "read-only file deleted");

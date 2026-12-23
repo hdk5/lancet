@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::num::ParseIntError;
-use std::path::{MAIN_SEPARATOR_STR, Path};
+use std::path::{Path, PathBuf};
 
 use crate::core::api::FileEntry;
 use crate::core::download::tmp_path;
@@ -58,12 +58,22 @@ pub enum Damage {
     Files(usize),
 }
 
-/// A file to download: path relative to the install folder, expected CRC-64/XZ and size.
+/// A file of the game.
 #[derive(Clone, Debug)]
 pub struct GameFile {
+    /// Relative to the install folder, with `/` between segments on every system, as in the file
+    /// list and in URLs. [`disk_path`] gives the path on disk.
     pub path: String,
+    /// The expected CRC-64/XZ.
     pub hash: u64,
     pub size: u64,
+}
+
+/// Where the game's file `path` is on disk, in the install folder `dir`.
+pub fn disk_path(dir: &Path, path: &str) -> PathBuf {
+    let mut on_disk = dir.to_path_buf();
+    on_disk.extend(path.split('/'));
+    on_disk
 }
 
 /// Converts manifest entries to files, checking every path. Paths start
@@ -97,9 +107,9 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError>
     Ok(files)
 }
 
-/// The path relative to the install folder: the non-empty `/`-separated
-/// segments, joined with the system's separator. Rejects paths that could point outside the
-/// install folder or that Windows would read as something else.
+/// The path relative to the install folder: the non-empty segments, with one `/` between them.
+/// Rejects paths that could point outside the install folder or that Windows would read as
+/// something else.
 fn normalize_path(raw: &str) -> Result<String, PathProblem> {
     let segments: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
@@ -108,7 +118,7 @@ fn normalize_path(raw: &str) -> Result<String, PathProblem> {
     if let Some(problem) = segments.iter().find_map(|s| bad_segment(s)) {
         return Err(problem);
     }
-    Ok(segments.join(MAIN_SEPARATOR_STR))
+    Ok(segments.join("/"))
 }
 
 /// What's wrong with a path segment, if anything.
@@ -149,7 +159,7 @@ fn bad_segment(segment: &str) -> Option<PathProblem> {
 /// What an install or update does.
 pub struct Plan<'a> {
     pub download: Vec<&'a GameFile>,
-    /// Paths relative to the install folder.
+    /// Paths as in [`GameFile`].
     pub delete: Vec<String>,
     /// Every path in the old and new file lists, whose leftover `.tmp` files are deleted.
     pub known: Vec<String>,
@@ -194,7 +204,7 @@ pub fn plan<'a>(files: &'a [GameFile], old: &[GameFile], dir: &Path) -> Plan<'a>
 
 /// Whether `file` exists in `dir` with the right size.
 pub fn size_ok(dir: &Path, file: &GameFile) -> bool {
-    fs::metadata(dir.join(&file.path)).is_ok_and(|m| m.len() == file.size)
+    fs::metadata(disk_path(dir, &file.path)).is_ok_and(|m| m.len() == file.size)
 }
 
 /// Bytes left to download: partial `.tmp` files from an earlier run count as downloaded.
@@ -202,7 +212,7 @@ pub fn download_size(dir: &Path, files: &[&GameFile]) -> u64 {
     files
         .iter()
         .map(|f| {
-            let partial = fs::metadata(tmp_path(&dir.join(&f.path))).map_or(0, |m| m.len());
+            let partial = fs::metadata(tmp_path(&disk_path(dir, &f.path))).map_or(0, |m| m.len());
             f.size - partial.min(f.size)
         })
         .sum()
@@ -280,7 +290,7 @@ mod tests {
             size,
         };
         let entry = |path: &str, hash: u64| GameFile {
-            path: sep(path),
+            path: path.into(),
             hash,
             size: 0,
         };
@@ -307,20 +317,28 @@ mod tests {
         let download: Vec<&str> = plan.download.iter().map(|f| f.path.as_str()).collect();
         if cfg!(windows) {
             assert_eq!(download, ["wrong_size", "missing", "changed", "new"]);
-            assert_eq!(plan.delete, [sep("gone/a.dll")]);
+            assert_eq!(plan.delete, ["gone/a.dll"]);
         } else {
             assert_eq!(
                 download,
                 ["wrong_size", "missing", "changed", "new", "case"]
             );
-            assert_eq!(plan.delete, ["Case".to_owned(), sep("gone/a.dll")]);
+            assert_eq!(plan.delete, ["Case", "gone/a.dll"]);
         }
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// `path` with the system's separator.
-    fn sep(path: &str) -> String {
-        path.replace('/', MAIN_SEPARATOR_STR)
+    #[test]
+    fn paths_on_disk() {
+        // Compared as text: as paths, Windows takes `/` and `\` for the same.
+        let text = |path: PathBuf| path.into_os_string().into_string().unwrap();
+        let sep = std::path::MAIN_SEPARATOR;
+        let dir = Path::new("game");
+        assert_eq!(
+            text(disk_path(dir, "a/b c/x.dll")),
+            format!("game{sep}a{sep}b c{sep}x.dll")
+        );
+        assert_eq!(text(disk_path(dir, "x.dll")), format!("game{sep}x.dll"));
     }
 
     #[test]
@@ -342,19 +360,19 @@ mod tests {
             .into_iter()
             .map(|f| f.path)
             .collect();
-        assert_eq!(paths, [sep("a/x.dll"), sep("b")]);
+        assert_eq!(paths, ["a/x.dll", "b"]);
         // A different hash: the list is invalid.
         let err = game_files(&[entry("//a/x.dll", "1"), entry("/A/x.dll", "2")]).unwrap_err();
         assert_eq!(err.path, "/A/x.dll");
         assert!(
-            matches!(&err.problem, EntryProblem::Conflict { first } if *first == sep("a/x.dll")),
+            matches!(&err.problem, EntryProblem::Conflict { first } if *first == "a/x.dll"),
             "{err:?}"
         );
     }
 
     #[test]
     fn unsafe_paths_rejected() {
-        assert_eq!(normalize_path("//a//b.dll").unwrap(), sep("a/b.dll"));
+        assert_eq!(normalize_path("//a//b.dll").unwrap(), "a/b.dll");
         for ok in [
             "/console",
             "/a/icon.d",

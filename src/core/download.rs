@@ -13,7 +13,7 @@ use ureq::http::{Response, StatusCode};
 
 use crate::core::api::{Cdn, Release};
 use crate::core::error::{Error, FileAction, FileError, Result, file_error};
-use crate::core::plan::GameFile;
+use crate::core::plan::{GameFile, disk_path};
 use crate::core::report::{Event, Progress, Report};
 
 /// For each download attempt, whether to use the backup CDN: 4 tries on the primary,
@@ -29,13 +29,9 @@ const PARALLEL: usize = 10;
 const EXTRA_ROUNDS: usize = 3;
 
 /// `<cdn>/<source>/<path>`, with the file name encoded like JavaScript's `encodeURIComponent`
-/// (file names contain spaces, `[`, `]` and `#`; folder names don't). `path` is normalized, with
-/// the system's separator, which no segment contains.
+/// (file names contain spaces, `[`, `]` and `#`; folder names don't).
 fn file_url(cdn: &str, source: &str, path: &str) -> String {
-    let path = path.replace(std::path::MAIN_SEPARATOR, "/");
-    let (dir, name) = path
-        .rsplit_once('/')
-        .map_or(("", path.as_str()), |(d, n)| (d, n));
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let mut url = format!("{}/{}", cdn.trim_end_matches('/'), source.trim_matches('/'));
     if !dir.is_empty() {
         url = format!("{url}/{dir}");
@@ -215,7 +211,7 @@ impl<'a> Downloader<'a> {
     /// Downloads one file unless it's in place, retrying across the CDNs until its size and
     /// checksum are right. Gives up at once on a disk error, or when another download had one.
     fn download(&self, file: &GameFile) -> Result<(), DownloadError> {
-        let target = self.dir.join(&file.path);
+        let target = disk_path(self.dir, &file.path);
         if already_in_place(&target, file) {
             self.report
                 .event(Event::AlreadyInPlace { path: &file.path });
@@ -870,9 +866,8 @@ mod tests {
             ),
             "https://cdn.example/Arknights_EN-043.0.0-game/Arknights.exe"
         );
-        let nested = ["Arknights_Data", "a b#.dat"].join(std::path::MAIN_SEPARATOR_STR);
         assert_eq!(
-            file_url("https://cdn.example", "src", &nested),
+            file_url("https://cdn.example", "src", "Arknights_Data/a b#.dat"),
             "https://cdn.example/src/Arknights_Data/a%20b%23.dat"
         );
         assert_eq!(
