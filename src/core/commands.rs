@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::api::{Api, GameConfig, Release};
 use crate::core::commit::{delete_files, replace_files};
-use crate::core::download::{download_all, tmp_path};
+use crate::core::download::download_all;
 use crate::core::error::{Error, FileAction, FileList, Result, file_error};
 use crate::core::launch::{Launch, check_commandline, game_running, launch_installed};
 use crate::core::location::{Folder, check_folder, install_folder};
@@ -428,30 +428,16 @@ fn apply(
     if game_running(dir) {
         return Err(Error::GameRunning);
     }
-    let (cdn, manifest) = (&release.cdn, &release.manifest);
     // A new install writes manifest.json first, so an interrupted one is found and resumed as
     // an incomplete install. An update keeps the old metadata until the
     // end: its old version is what makes the next run resume it.
     if metadata::state(dir, tag).is_none() {
-        metadata::write_manifest(dir, tag, game, &manifest.file)?;
+        metadata::write_manifest(dir, tag, game, &release.manifest.file)?;
     }
-    download_all(
-        &api.client,
-        cdn,
-        &manifest.source,
-        &plan.download,
-        dir,
-        report,
-    )?;
-    // Files the skip rule found in place have no .tmp.
-    let downloaded = plan
-        .download
-        .iter()
-        .filter(|f| tmp_path(&dir.join(&f.path)).exists())
-        .count();
+    let downloaded = download_all(&api.client, release, &plan.download, dir, report)?;
     replace_files(dir, &plan.download)?;
     delete_files(dir, &plan.delete, &plan.known, report)?;
-    metadata::write_manifest(dir, tag, game, &manifest.file)?;
+    metadata::write_manifest(dir, tag, game, &release.manifest.file)?;
     metadata::write_config(dir, tag, game)?;
     Ok(downloaded)
 }
