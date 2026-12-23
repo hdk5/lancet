@@ -12,7 +12,7 @@ use indicatif::BinaryBytes;
 use crate::core::{
     Address, CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event,
     FeedError, FileAction, FileError, FileList, FileListError, MANIFEST_FILE, PathProblem,
-    ReplyProblem, RequestError, Server, ServerSource, State, Status, quote_word,
+    ReplyProblem, RequestError, Server, ServerSource, State, Target, quote_word,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -237,9 +237,6 @@ pub fn error(e: &Error) -> String {
             server.tag(),
             dir.display()
         ),
-        Error::NotComplete { server, dir } => {
-            format!("{} has no complete {} install", dir.display(), server.tag())
-        }
         Error::WrongServer {
             dir,
             tag,
@@ -338,19 +335,17 @@ fn server_source(source: &ServerSource) -> String {
 }
 
 /// The part of the status that needs no server.
-pub fn status(status: &Status) -> String {
-    let target = &status.target;
-    let note = match target.folder.state {
-        Some(State::Complete) => "",
-        Some(State::Incomplete) => " (incomplete)",
-        None => " (new install)",
+pub fn status(target: &Target) -> String {
+    let (note, installed) = match &target.folder.state {
+        Some(State::Complete(installed)) => ("", installed.version.as_str()),
+        Some(State::Incomplete) => (" (incomplete)", "-"),
+        None => (" (new install)", "-"),
     };
     format!(
-        "Server:    {} ({})\nLocation:  {}{note}\nInstalled: {}",
+        "Server:    {} ({})\nLocation:  {}{note}\nInstalled: {installed}",
         target.server.name(),
         server_source(&target.source),
-        target.folder.dir.display(),
-        status.installed.as_deref().unwrap_or("-")
+        target.folder.dir.display()
     )
 }
 
@@ -529,7 +524,7 @@ mod tests {
 
     use ureq::http::StatusCode;
 
-    use crate::core::{FailedDownload, Folder, FolderSource, Target, split_words};
+    use crate::core::{FailedDownload, Folder, FolderSource, Installed, split_words};
 
     #[test]
     fn plain_progress() {
@@ -600,26 +595,32 @@ mod tests {
 
     #[test]
     fn status_lines() {
-        let shown = |state, installed: Option<&str>| {
-            status(&Status {
-                target: Target {
-                    server: Server::KR,
-                    source: ServerSource::Given,
-                    folder: Folder {
-                        dir: "games".into(),
-                        source: FolderSource::Given,
-                        state,
-                    },
+        let shown = |state| {
+            status(&Target {
+                server: Server::KR,
+                source: ServerSource::Given,
+                folder: Folder {
+                    dir: "games".into(),
+                    source: FolderSource::Given,
+                    state,
                 },
-                installed: installed.map(String::from),
             })
         };
+        let installed = Installed {
+            version: "43.0.0".into(),
+            exe: "Arknights".into(),
+            params: vec![],
+        };
         assert_eq!(
-            shown(Some(State::Complete), Some("43.0.0")),
+            shown(Some(State::Complete(installed))),
             "Server:    KR (from --server)\nLocation:  games\nInstalled: 43.0.0"
         );
         assert_eq!(
-            shown(None, None),
+            shown(Some(State::Incomplete)),
+            "Server:    KR (from --server)\nLocation:  games (incomplete)\nInstalled: -"
+        );
+        assert_eq!(
+            shown(None),
             "Server:    KR (from --server)\nLocation:  games (new install)\nInstalled: -"
         );
         assert_eq!(

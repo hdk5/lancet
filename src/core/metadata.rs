@@ -1,6 +1,7 @@
 //! The official launcher's metadata files in the install folder.
 //! Writing them the same way lets the official launcher recognize an install made by lancet.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -96,11 +97,11 @@ pub fn write_config(dir: &Path, tag: &str, game: &GameConfig) -> Result<(), File
     write_json(&dir.join(CONFIG_FILE), &config)
 }
 
-/// The state of an install, in the order to prefer them.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+/// The state of an install.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum State {
-    /// A `game-launcher-config.json` with a valid `vc`.
-    Complete,
+    /// A `game-launcher-config.json` with a valid `vc`, which says this.
+    Complete(Installed),
     /// No such config, but the metadata still names the server, even with a bad `vc`: a new
     /// install that was interrupted, or a damaged install.
     Incomplete,
@@ -108,8 +109,8 @@ pub enum State {
 
 /// The state of the install of `tag` in `dir`, if there's one.
 pub fn state(dir: &Path, tag: &str) -> Option<State> {
-    if installed(dir, tag).is_some() {
-        Some(State::Complete)
+    if let Some(installed) = installed(dir, tag) {
+        Some(State::Complete(installed))
     } else if tags_named(dir).iter().any(|t| t == tag) {
         Some(State::Incomplete)
     } else {
@@ -133,7 +134,8 @@ pub fn tags_named(dir: &Path) -> Vec<String> {
     tags
 }
 
-/// What `game-launcher-config.json` says about a complete install.
+/// What a complete install has, and how to start it.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Installed {
     pub version: String,
     /// The executable's name, with or without `.exe`.
@@ -141,9 +143,45 @@ pub struct Installed {
     pub params: Vec<String>,
 }
 
+impl Installed {
+    pub fn is_at_least(&self, version: &str) -> bool {
+        version_cmp(&self.version, version).is_ge()
+    }
+}
+
+/// Compares versions like the official launcher: dot-separated parts as integers, so
+/// `043.0.0` equals `43.0.0`. Like JavaScript's `parseInt`, a part counts up to its first non-digit.
+fn version_cmp(a: &str, b: &str) -> Ordering {
+    fn parts(v: &str) -> Vec<u64> {
+        v.split('.')
+            .map(|p| {
+                let digits: String = p.trim().chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().unwrap_or(0)
+            })
+            .collect()
+    }
+    let (a, b) = (parts(a), parts(b));
+    let part = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    (0..a.len().max(b.len()))
+        .map(|i| part(&a, i).cmp(&part(&b, i)))
+        .find(|o| o.is_ne())
+        .unwrap_or(Ordering::Equal)
+}
+
+/// What's installed once an install or update to `game` is done.
+impl From<&GameConfig> for Installed {
+    fn from(game: &GameConfig) -> Self {
+        Installed {
+            version: game.game_latest_version.clone(),
+            exe: game.game_start_exe_name.clone(),
+            params: game.game_start_params.clone(),
+        }
+    }
+}
+
 /// The install in `dir`, if it holds a complete install of `tag`: a `game-launcher-config.json`
 /// with that tag and a valid `vc`.
-pub fn installed(dir: &Path, tag: &str) -> Option<Installed> {
+fn installed(dir: &Path, tag: &str) -> Option<Installed> {
     let object = read_object(&dir.join(CONFIG_FILE))?;
     if !vc_ok(&object, &[]) {
         return None;
@@ -275,6 +313,17 @@ mod tests {
 
     /// Expected `vc` values come from a real install written by the official launcher.
     #[test]
+    fn versions() {
+        use Ordering::*;
+        assert_eq!(version_cmp("043.0.0", "43.0.0"), Equal);
+        assert_eq!(version_cmp("43.0.0", "43.0.1"), Less);
+        assert_eq!(version_cmp("43.10.0", "43.9.0"), Greater);
+        assert_eq!(version_cmp("43.0", "43.0.0"), Equal);
+        assert_eq!(version_cmp("38.7.62", "38.7.6"), Greater);
+        assert_eq!(version_cmp("44.0.0b", "44.0.0"), Equal);
+    }
+
+    #[test]
     fn matches_official_files() {
         let dir = std::env::temp_dir().join(format!("lancet-metadata-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -331,11 +380,17 @@ mod tests {
             text.contains(r#""vc": "C4wYaAkhlT8UqYaWoy/65Q==""#),
             "{text}"
         );
-        let installed = installed(&dir, "Arknights_EN").unwrap();
-        assert_eq!(installed.version, "043.0.0");
-        assert_eq!(installed.exe, "Arknights");
-        assert!(installed.params.is_empty());
-        assert_eq!(state(&dir, "Arknights_EN"), Some(State::Complete));
+        let installed = Installed {
+            version: "043.0.0".into(),
+            exe: "Arknights".into(),
+            params: vec![],
+        };
+        // What's written is also what an install or update reports without reading it back.
+        assert_eq!(installed, Installed::from(&game));
+        assert_eq!(
+            state(&dir, "Arknights_EN"),
+            Some(State::Complete(installed))
+        );
         assert_eq!(state(&dir, "Arknights_JP"), None);
 
         let tampered = text.replace("043.0.0", "044.0.0");

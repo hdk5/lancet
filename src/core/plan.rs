@@ -1,6 +1,5 @@
 //! The game's file list, and what an install or update downloads and deletes.
 
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::num::ParseIntError;
@@ -147,25 +146,6 @@ fn bad_segment(segment: &str) -> Option<PathProblem> {
     None
 }
 
-/// Compares versions like the official launcher: dot-separated parts as integers, so
-/// `043.0.0` equals `43.0.0`. Like JavaScript's `parseInt`, a part counts up to its first non-digit.
-pub fn version_cmp(a: &str, b: &str) -> CmpOrdering {
-    fn parts(v: &str) -> Vec<u64> {
-        v.split('.')
-            .map(|p| {
-                let digits: String = p.trim().chars().take_while(char::is_ascii_digit).collect();
-                digits.parse().unwrap_or(0)
-            })
-            .collect()
-    }
-    let (a, b) = (parts(a), parts(b));
-    let part = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
-    (0..a.len().max(b.len()))
-        .map(|i| part(&a, i).cmp(&part(&b, i)))
-        .find(|o| o.is_ne())
-        .unwrap_or(CmpOrdering::Equal)
-}
-
 /// What an install or update does.
 pub struct Plan<'a> {
     pub download: Vec<&'a GameFile>,
@@ -291,17 +271,6 @@ mod tests {
             6 + 10
         );
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn versions() {
-        use CmpOrdering::*;
-        assert_eq!(version_cmp("043.0.0", "43.0.0"), Equal);
-        assert_eq!(version_cmp("43.0.0", "43.0.1"), Less);
-        assert_eq!(version_cmp("43.10.0", "43.9.0"), Greater);
-        assert_eq!(version_cmp("43.0", "43.0.0"), Equal);
-        assert_eq!(version_cmp("38.7.62", "38.7.6"), Greater);
-        assert_eq!(version_cmp("44.0.0b", "44.0.0"), Equal);
     }
 
     #[test]

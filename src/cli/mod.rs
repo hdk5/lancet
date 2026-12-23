@@ -69,9 +69,9 @@ fn run(command: Option<Command>, options: &Options, console: &Console) -> Result
 /// Shows the status, each part as soon as it's known: what needs the server can take a while. A
 /// server that can't be asked for the latest version is part of the status, not an error.
 fn status(options: &Options, console: &Console) -> Result<(), Error> {
-    let status = core::status(options, console)?;
-    console.info(&text::status(&status));
-    let latest = match status.latest(console) {
+    let target = core::find_target(options, console)?;
+    console.info(&text::status(&target));
+    let latest = match target.latest(console) {
         Ok(latest) => latest,
         Err(e) => {
             console.info(&text::status_no_latest(&e));

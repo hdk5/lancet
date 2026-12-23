@@ -8,9 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::core::error::{Error, FileAction, Result, file_error};
-use crate::core::metadata;
 use crate::core::report::{Event, Report};
-use crate::core::server::Server;
 use crate::platform;
 
 /// How long to watch the game after starting it for an immediate failure.
@@ -34,24 +32,10 @@ pub struct Launch<'a> {
     pub foreground: bool,
 }
 
-/// Starts the game of the complete install of `server` in `dir`.
-pub fn launch_installed(
-    dir: &Path,
-    server: Server,
-    how: Launch,
-    report: &dyn Report,
-) -> Result<()> {
-    let installed = metadata::installed(dir, server.tag()).ok_or_else(|| Error::NotComplete {
-        server,
-        dir: dir.to_path_buf(),
-    })?;
-    launch(dir, &installed.exe, &installed.params, how, report)
-}
-
 /// Starts the game: `<dir>\<exe>.exe` with `params`, in `dir`. In the foreground it shares
 /// lancet's terminal, and an exit with an error is reported whenever it comes. Otherwise it's
 /// detached from the console, and watched for a few seconds for an exit with an error.
-fn launch(
+pub fn launch(
     dir: &Path,
     exe: &str,
     params: &[String],

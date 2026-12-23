@@ -35,8 +35,6 @@ pub enum Error {
     },
     /// The command needs an install, and there's none in `dir`.
     NotInstalled { server: Server, dir: PathBuf },
-    /// There's no complete install in `dir` to start.
-    NotComplete { server: Server, dir: PathBuf },
     /// The metadata in `dir` names the game tag `tag`, not that of `server`.
     WrongServer {
         dir: PathBuf,

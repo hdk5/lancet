@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::error::{Error, FileAction, Result, file_error};
 use crate::core::lock::LOCK_FILE;
-use crate::core::metadata::{self, State};
+use crate::core::metadata::{self, Installed, State};
 use crate::core::report::{Event, Report};
 use crate::core::server::{Server, ServerSource};
 
@@ -20,6 +20,16 @@ pub struct Folder {
     pub source: FolderSource,
     /// The state of the install in it, if there's one.
     pub state: Option<State>,
+}
+
+impl Folder {
+    /// What's installed in it, if the install is complete.
+    pub fn installed(&self) -> Option<&Installed> {
+        match &self.state {
+            Some(State::Complete(installed)) => Some(installed),
+            Some(State::Incomplete) | None => None,
+        }
+    }
 }
 
 /// Why a folder was chosen.
@@ -37,6 +47,12 @@ pub enum FolderSource {
 pub struct Install {
     pub dir: PathBuf,
     pub state: State,
+}
+
+impl Install {
+    fn is_complete(&self) -> bool {
+        matches!(self.state, State::Complete(_))
+    }
 }
 
 /// Where an install of `server` may be: only `path` if given, else the
@@ -72,7 +88,7 @@ pub fn install_folder(
     let installs = find_installs(path, cwd, server);
     let complete: Vec<PathBuf> = installs
         .iter()
-        .filter(|i| i.state == State::Complete)
+        .filter(|i| i.is_complete())
         .map(|i| i.dir.clone())
         .collect();
     if complete.len() > 1 {
@@ -81,17 +97,16 @@ pub fn install_folder(
             dirs: &complete,
         });
     }
-    let install = installs.into_iter().min_by_key(|i| i.state);
+    let install = installs.into_iter().min_by_key(|i| !i.is_complete());
     let source = match (path, &install) {
         (Some(_), _) => FolderSource::Given,
         (None, Some(_)) => FolderSource::Found,
         (None, None) => FolderSource::Default,
     };
-    let state = install.as_ref().map(|i| i.state);
-    let dir = match (install, path) {
-        (Some(install), _) => install.dir,
-        (None, Some(path)) => cwd.join(path),
-        (None, None) => cwd.join(server.tag()),
+    let (dir, state) = match (install, path) {
+        (Some(install), _) => (install.dir, Some(install.state)),
+        (None, Some(path)) => (cwd.join(path), None),
+        (None, None) => (cwd.join(server.tag()), None),
     };
     Folder { dir, source, state }
 }
@@ -211,13 +226,14 @@ mod tests {
         assert_eq!(dir(None, Server::JP), (cwd.join("Arknights_JP"), None));
 
         // A complete install wins over an incomplete one, wherever it is.
+        let complete = || Some(State::Complete(Installed::from(&game)));
         metadata::write_config(&cwd, "Arknights_EN", &game).unwrap();
-        assert_eq!(dir(None, en), (cwd.clone(), Some(State::Complete)));
+        assert_eq!(dir(None, en), (cwd.clone(), complete()));
         // With two complete ones, the first in candidate order, with a warning.
         metadata::write_config(&sub, "Arknights_EN", &game).unwrap();
-        assert_eq!(dir(None, en), (cwd.clone(), Some(State::Complete)));
+        assert_eq!(dir(None, en), (cwd.clone(), complete()));
         // A path given: only that folder is checked.
-        assert_eq!(dir(Some(&sub), en), (sub.clone(), Some(State::Complete)));
+        assert_eq!(dir(Some(&sub), en), (sub.clone(), complete()));
         assert_eq!(source(Some(&sub)), FolderSource::Given);
         fs::remove_dir_all(&cwd).unwrap();
     }
@@ -250,13 +266,13 @@ mod tests {
         assert_eq!(wrong_tag(None).as_deref(), Some("Arknights_JP"));
         // Metadata of another server counts even next to an install of this one.
         metadata::write_config(&dir, "Arknights_EN", &game).unwrap();
-        let complete = Some(State::Complete);
-        assert_eq!(wrong_tag(complete).as_deref(), Some("Arknights_JP"));
+        let complete = || Some(State::Complete(Installed::from(&game)));
+        assert_eq!(wrong_tag(complete()).as_deref(), Some("Arknights_JP"));
         metadata::write_manifest(&dir, "Arknights_EN", &game, &[]).unwrap();
-        check(complete).unwrap();
+        check(complete()).unwrap();
         // So does a tag lancet doesn't know.
         metadata::write_manifest(&dir, "Arknights_CN", &game, &[]).unwrap();
-        assert_eq!(wrong_tag(complete).as_deref(), Some("Arknights_CN"));
+        assert_eq!(wrong_tag(complete()).as_deref(), Some("Arknights_CN"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
