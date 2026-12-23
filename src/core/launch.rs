@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::core::error::{Error, FileAction, Result, file_error};
+use crate::core::plan::disk_path;
 use crate::core::report::{Event, Report};
 use crate::platform;
 
@@ -43,7 +44,7 @@ pub fn launch(
     report: &dyn Report,
 ) -> Result<()> {
     let name = exe_name(exe);
-    let path = dir.join(&name);
+    let path = disk_path(dir, &name);
     let path = std::path::absolute(&path).map_err(file_error(FileAction::Resolve, &path))?;
     let argv = launch_argv(&path, params, how.commandline.unwrap_or_default())?;
     report.event(Event::Starting(&argv));
@@ -205,7 +206,7 @@ pub fn split_words(s: &str) -> Result<Vec<String>, CommandlineError> {
 /// Whether the game runs from `dir`, by its executable `exe`. The official launcher kills it;
 /// lancet leaves that to the user.
 pub fn game_running(dir: &Path, exe: &str) -> bool {
-    platform::is_running(&dir.join(exe_name(exe)))
+    platform::is_running(&disk_path(dir, &exe_name(exe)))
 }
 
 #[cfg(test)]
@@ -388,7 +389,7 @@ mod tests {
         game.kill().unwrap();
         game.wait().unwrap();
         assert_eq!(names, [true, true, false]);
-        assert_eq!(other_case, cfg!(windows));
+        assert!(other_case);
         assert!(linked, "through a link to its folder");
         assert!(!elsewhere);
         fs::remove_dir_all(&dir).unwrap();

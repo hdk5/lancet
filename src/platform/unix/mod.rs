@@ -1,6 +1,6 @@
 //! The Unix APIs lancet uses, with the same functions as `windows`. What's here should work on any
 //! Unix, but only Linux is built and tested. What differs between them is in a module for each
-//! system: how names of files compare, and what can be seen of running processes.
+//! system: how files are found by name, and what can be seen of running processes.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
@@ -20,7 +20,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as os;
 
-pub use os::file_key;
+pub use os::find_name;
 
 /// Whether the system runs Windows programs by itself, without Wine or Proton.
 pub const RUNS_WINDOWS_PROGRAMS: bool = false;

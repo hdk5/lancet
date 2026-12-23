@@ -72,9 +72,9 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// What makes two paths of files the same file: Windows ignores case.
-pub fn file_key(path: &str) -> String {
-    path.to_lowercase()
+/// Where the file or folder `name` is in `folder`, or would be created. Windows ignores case itself.
+pub fn find_name(folder: &Path, name: &str) -> PathBuf {
+    folder.join(name)
 }
 
 /// Opens `path` with no sharing allowed, so no other process can open it while it's open.

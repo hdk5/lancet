@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::core::api::FileEntry;
 use crate::core::download::tmp_path;
 use crate::core::metadata;
-use crate::platform::file_key;
+use crate::platform::find_name;
 
 /// What's wrong with a list of the game's files: an entry of it, by its path in the list.
 #[derive(Debug)]
@@ -69,11 +69,17 @@ pub struct GameFile {
     pub size: u64,
 }
 
-/// Where the game's file `path` is on disk, in the install folder `dir`.
+/// Where the game's file or folder `path` is on disk, in the install folder `dir`, or where it
+/// would be created. The game ignores case in names, as Windows and Wine do, so whatever is there
+/// under a name that differs only in case is used, rather than having both.
 pub fn disk_path(dir: &Path, path: &str) -> PathBuf {
-    let mut on_disk = dir.to_path_buf();
-    on_disk.extend(path.split('/'));
-    on_disk
+    path.split('/')
+        .fold(dir.to_path_buf(), |folder, name| find_name(&folder, name))
+}
+
+/// What two paths of the same file have in common, since the game ignores case in names.
+fn file_key(path: &str) -> String {
+    path.to_lowercase()
 }
 
 /// Converts manifest entries to files, checking every path. Paths start
@@ -91,7 +97,7 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError>
         let path = normalize_path(&e.path).map_err(|p| bad(EntryProblem::Path(p)))?;
         let hash = e.hash.parse().map_err(|e| bad(EntryProblem::Hash(e)))?;
         let size = e.size.parse().map_err(|e| bad(EntryProblem::Size(e)))?;
-        match seen.get(&path.to_lowercase()) {
+        match seen.get(&file_key(&path)) {
             Some(&i) if (files[i].hash, files[i].size) == (hash, size) => {}
             Some(&i) => {
                 return Err(bad(EntryProblem::Conflict {
@@ -99,7 +105,7 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError>
                 }));
             }
             None => {
-                seen.insert(path.to_lowercase(), files.len());
+                seen.insert(file_key(&path), files.len());
                 files.push(GameFile { path, hash, size });
             }
         }
@@ -166,9 +172,8 @@ pub struct Plan<'a> {
 }
 
 /// Compares the new file list with the old one: download files that are new,
-/// changed, missing or the wrong size; delete files that are gone. Where case matters in names, a
-/// file whose name only changed case is downloaded under its new name and the old one deleted, so
-/// Wine never sees two names that differ only in case.
+/// changed, missing or the wrong size; delete files that are gone. A file whose name only changed
+/// case is the same file, and keeps the name it has on disk.
 pub fn plan<'a>(files: &'a [GameFile], old: &[GameFile], dir: &Path) -> Plan<'a> {
     let old: HashMap<String, (String, u64)> = old
         .iter()
@@ -315,16 +320,9 @@ mod tests {
         ];
         let plan = plan(&files, &old, &dir);
         let download: Vec<&str> = plan.download.iter().map(|f| f.path.as_str()).collect();
-        if cfg!(windows) {
-            assert_eq!(download, ["wrong_size", "missing", "changed", "new"]);
-            assert_eq!(plan.delete, ["gone/a.dll"]);
-        } else {
-            assert_eq!(
-                download,
-                ["wrong_size", "missing", "changed", "new", "case"]
-            );
-            assert_eq!(plan.delete, ["Case", "gone/a.dll"]);
-        }
+        // "Case" is "case": neither downloaded again nor deleted.
+        assert_eq!(download, ["wrong_size", "missing", "changed", "new"]);
+        assert_eq!(plan.delete, ["gone/a.dll"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

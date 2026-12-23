@@ -620,6 +620,85 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Every file and folder in `dir`, as paths relative to it, in lowercase and sorted.
+    fn tree(dir: &Path) -> Vec<String> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_str().unwrap().to_lowercase();
+            if entry.path().is_dir() {
+                paths.extend(tree(&entry.path()).iter().map(|p| format!("{name}/{p}")));
+            }
+            paths.push(name);
+        }
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn names_never_differ_only_in_case() {
+        let dir = test_target("case").parent().unwrap().to_path_buf();
+        let host = serve_names();
+        let entry = |path: &str, content: &str| FileEntry {
+            path: path.into(),
+            hash: crc(content.as_bytes()).to_string(),
+            size: content.len().to_string(),
+        };
+        let release = Release {
+            cdn: Cdn {
+                primary_cdn: host.clone(),
+                back_up_cdn: host,
+            },
+            manifest: Manifest {
+                source: "/src".into(),
+                // The test server sends each file's name as its content.
+                file: ["/data/same", "/data/changed", "/New/a", "/new/b"]
+                    .map(|path| entry(path, path.rsplit('/').next().unwrap()))
+                    .into(),
+            },
+        };
+        // The old version wrote some names in another case, and the game added a file of its own.
+        fs::create_dir(dir.join("Data")).unwrap();
+        fs::write(dir.join("Data/Same"), "same").unwrap();
+        fs::write(dir.join("Data/Changed"), "old").unwrap();
+        fs::write(dir.join("Data/Gone"), "gone").unwrap();
+        fs::write(dir.join("Data/own"), "").unwrap();
+        let old = [
+            entry("/Data/Same", "same"),
+            entry("/Data/Changed", "old"),
+            entry("/DATA/GONE", "gone"),
+        ];
+        let old = game_files(&old).unwrap();
+        let files = game_files(&release.manifest.file).unwrap();
+        let plan = plan(&files, &old, &dir);
+
+        let report = Recorder::default();
+        let api = Api::for_tests(Server::EN, &report);
+        let mut lock = InstallLock::new(&dir);
+        apply(&api, &test_game(), &release, &plan, &mut lock, &report).unwrap();
+        drop(lock);
+        let names = tree(&dir);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|p| !p.contains('.'))
+                .collect::<Vec<_>>(),
+            [
+                "data",
+                "data/changed",
+                "data/own",
+                "data/same",
+                "new",
+                "new/a",
+                "new/b"
+            ]
+        );
+        let changed = fs::read(crate::core::plan::disk_path(&dir, "data/changed")).unwrap();
+        assert_eq!(changed, b"changed");
+        assert_eq!(crate::core::plan::damaged(&dir), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn new_install_writes_manifest_first() {
         let dir = test_target("manifest-first")

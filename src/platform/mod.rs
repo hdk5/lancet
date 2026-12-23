@@ -17,14 +17,19 @@ use unix as os;
 use windows as os;
 
 pub use os::{
-    Process, RUNS_WINDOWS_PROGRAMS, clear_readonly, console_is_own, detach, file_key, free_space,
+    Process, RUNS_WINDOWS_PROGRAMS, clear_readonly, console_is_own, detach, find_name, free_space,
     held_open, open_exclusive, requires_elevation, start_elevated, user_locale,
 };
 
 /// Whether the program at `exe` is running. Both paths are compared with links resolved, since a
-/// system may list a program by another path than the one it was started by.
+/// system may list a program by another path than the one it was started by. Case in the program's
+/// name doesn't count, as for Windows and Wine.
 pub fn is_running(exe: &Path) -> bool {
-    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolve = |path: &Path| {
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
+        (path.parent().map(Path::to_path_buf), name)
+    };
     let exe = resolve(exe);
     os::running_exes()
         .iter()

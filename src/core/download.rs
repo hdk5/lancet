@@ -101,6 +101,14 @@ pub fn download_all(
     dir: &Path,
     report: &dyn Report,
 ) -> Result<usize> {
+    // Before the threads start, so that of two folders whose names differ only in case, the second
+    // one always finds the first.
+    for file in files {
+        if let Some((folder, _)) = file.path.rsplit_once('/') {
+            let folder = disk_path(dir, folder);
+            fs::create_dir_all(&folder).map_err(file_error(FileAction::Create, &folder))?;
+        }
+    }
     let downloader = Downloader::new(client, release, dir, report);
     report.progress(Progress::Started {
         files: files.len(),
@@ -361,12 +369,9 @@ struct Partial<'a> {
 }
 
 impl<'a> Partial<'a> {
-    /// Opens the `.tmp` of `target`, or starts one. One that's bigger than the file is deleted
-    /// unread.
+    /// Opens the `.tmp` of `target`, whose folder exists, or starts one. One that's bigger than the
+    /// file is deleted unread.
     fn open(target: &Path, file: &'a GameFile, report: &'a dyn Report) -> Result<Self, FileError> {
-        if let Some(dir) = target.parent() {
-            fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
-        }
         let mut partial = Partial {
             file,
             tmp: tmp_path(target),
@@ -769,15 +774,17 @@ mod tests {
     #[test]
     fn disk_errors_stop_everything() {
         let dir = test_target("disk-error").parent().unwrap().to_path_buf();
-        // A file where a folder should be: the .tmp can't be created. Retrying wouldn't help,
-        // so there's no retry (that would take a minute), and no request (nothing listens).
-        fs::write(dir.join("blocker"), "").unwrap();
+        // A folder where a .tmp should be: it can't be written. Retrying wouldn't help, so there's
+        // no retry (that would take a minute). The files are empty, so nothing is requested either.
+        for i in 0..3 {
+            fs::create_dir_all(dir.join(format!("{i}.tmp/x"))).unwrap();
+        }
         let nowhere = release_from("http://127.0.0.1:1");
         let files: Vec<GameFile> = (0..3)
             .map(|i| GameFile {
-                path: format!("blocker/{i}"),
+                path: i.to_string(),
                 hash: 0,
-                size: 1,
+                size: 0,
             })
             .collect();
         let all: Vec<&GameFile> = files.iter().collect();
