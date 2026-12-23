@@ -27,11 +27,11 @@ pub use commands::{Command, Options, Target, find_target, run};
 pub use download::DownloadError;
 pub use error::{Error, FileAction, FileError, FileList};
 pub use launch::{CommandlineError, quote_word};
-pub use location::FolderSource;
+pub use location::{FolderSource, ServerSource};
 pub use metadata::{MANIFEST_FILE, State};
 pub use plan::{Damage, EntryProblem, FileListError, PathProblem};
 pub use report::{DownloadSize, Event, Progress, Report};
-pub use server::{Server, ServerSource};
+pub use server::Server;
 
 // Needed by name only in the interface's tests so far.
 #[cfg(test)]

@@ -216,10 +216,7 @@ pub fn damaged(dir: &Path) -> Option<Damage> {
         Ok(files) if !files.is_empty() => files,
         _ => return Some(Damage::Manifest),
     };
-    let bad = files
-        .iter()
-        .filter(|f| !fs::metadata(dir.join(&f.path)).is_ok_and(|m| m.len() == f.size))
-        .count();
+    let bad = files.iter().filter(|f| !size_ok(dir, f)).count();
     (bad > 0).then_some(Damage::Files(bad))
 }
 

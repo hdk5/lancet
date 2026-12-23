@@ -56,7 +56,7 @@ pub fn main() -> ExitCode {
 fn run(command: Option<Command>, options: &Options, console: &Console) -> Result<(), Error> {
     use core::Command as Core;
     let command = match command {
-        None => Core::Default,
+        None => Core::Play,
         Some(Command::Install) => Core::Install,
         Some(Command::Update) => Core::Update,
         Some(Command::Launch { offline }) => Core::Launch { offline },

@@ -1,4 +1,4 @@
-//! Finding the install, or choosing where a new one goes.
+//! Finding the install and its server, or choosing where a new one goes.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -8,11 +8,61 @@ use crate::core::error::{Error, FileAction, Result, file_error};
 use crate::core::lock::LOCK_FILE;
 use crate::core::metadata::{self, Installed, State};
 use crate::core::report::{Event, Report};
-use crate::core::server::{Server, ServerSource};
+use crate::core::server::Server;
 
 /// Files that don't count when deciding whether a folder is empty, in
 /// lowercase.
 const IGNORED_FILES: [&str; 4] = ["desktop.ini", "thumbs.db", ".ds_store", LOCK_FILE];
+
+/// Why a server was chosen.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ServerSource {
+    /// It was given as an option.
+    Given,
+    /// Its install was found, and no other server's.
+    Install,
+    /// Installs of these servers were found, its own among them.
+    SeveralInstalls(Vec<Server>),
+    /// It's the one for this locale of the user's.
+    Locale(String),
+    /// Nothing says which one.
+    Default,
+}
+
+/// Picks the server: the one `given` as an option, else the server of an install found in any
+/// state, else the one for the user's `locale`. If several servers have an install,
+/// prefer the one for the locale, else EN, then JP. Returns the server and why it was chosen.
+pub fn choose_server(
+    given: Option<Server>,
+    path: Option<&Path>,
+    cwd: &Path,
+    locale: Option<&str>,
+) -> (Server, ServerSource) {
+    if let Some(server) = given {
+        return (server, ServerSource::Given);
+    }
+    let found: Vec<Server> = Server::ALL
+        .into_iter()
+        .filter(|&server| !find_installs(path, cwd, server).is_empty())
+        .collect();
+    let for_locale = locale.map(Server::for_locale);
+    match (&found[..], locale) {
+        ([], Some(locale)) => (
+            Server::for_locale(locale),
+            ServerSource::Locale(locale.into()),
+        ),
+        ([], None) => (Server::EN, ServerSource::Default),
+        ([server], _) => (*server, ServerSource::Install),
+        ([first, ..], _) => {
+            let server = found
+                .iter()
+                .copied()
+                .find(|s| Some(*s) == for_locale)
+                .unwrap_or(*first);
+            (server, ServerSource::SeveralInstalls(found))
+        }
+    }
+}
 
 /// The folder a command works on.
 pub struct Folder {
@@ -161,6 +211,54 @@ mod tests {
     use super::*;
 
     use crate::core::test_util::{Recorder, test_game, test_target};
+
+    #[test]
+    fn server_from_installs() {
+        let cwd = test_target("choose").parent().unwrap().to_path_buf();
+        let choose = |given| choose_server(given, None, &cwd, None);
+        let choose_in = |locale| choose_server(None, None, &cwd, Some(locale));
+        assert_eq!(choose(None), (Server::EN, ServerSource::Default));
+        assert_eq!(choose(Some(Server::KR)), (Server::KR, ServerSource::Given));
+        assert_eq!(
+            choose_in("ja-JP"),
+            (Server::JP, ServerSource::Locale("ja-JP".into()))
+        );
+        assert_eq!(choose_in("ko").0, Server::KR);
+
+        // An incomplete KR install in Arknights_KR is found.
+        let game = test_game();
+        let kr = cwd.join("Arknights_KR");
+        fs::create_dir(&kr).unwrap();
+        metadata::write_manifest(&kr, "Arknights_KR", &game, &[]).unwrap();
+        assert_eq!(choose(None), (Server::KR, ServerSource::Install));
+        assert_eq!(choose_in("ja").0, Server::KR, "an install beats the locale");
+
+        // The current directory itself holds a JP install: both found, JP preferred.
+        metadata::write_config(&cwd, "Arknights_JP", &game).unwrap();
+        let both = ServerSource::SeveralInstalls(vec![Server::JP, Server::KR]);
+        assert_eq!(choose(None), (Server::JP, both));
+        assert_eq!(choose(Some(Server::KR)).0, Server::KR);
+        // ... unless the locale picks the other one.
+        assert_eq!(choose_in("ko-KR").0, Server::KR);
+        assert_eq!(choose_in("en-US").0, Server::JP);
+
+        // With a path given, only that folder counts: its metadata decides.
+        assert_eq!(choose_server(None, Some(&kr), &cwd, None).0, Server::KR);
+        let empty = cwd.join("empty");
+        assert_eq!(
+            choose_server(None, Some(&empty), &cwd, Some("ja")).0,
+            Server::JP
+        );
+        // A damaged install still names its server.
+        let damaged = cwd.join("damaged");
+        fs::create_dir(&damaged).unwrap();
+        metadata::write_manifest(&damaged, "Arknights_KR", &game, &[]).unwrap();
+        assert_eq!(
+            choose_server(None, Some(&damaged), &cwd, None).0,
+            Server::KR
+        );
+        fs::remove_dir_all(&cwd).unwrap();
+    }
 
     #[test]
     fn discovery_and_new_location() {

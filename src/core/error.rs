@@ -9,9 +9,9 @@ use std::process::ExitStatus;
 use crate::core::api::{Address, RequestError};
 use crate::core::download::FailedDownload;
 use crate::core::launch::CommandlineError;
-use crate::core::location::FolderSource;
+use crate::core::location::{FolderSource, ServerSource};
 use crate::core::plan::{Damage, FileListError};
-use crate::core::server::{Server, ServerSource};
+use crate::core::server::Server;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

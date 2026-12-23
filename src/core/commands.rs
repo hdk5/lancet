@@ -8,20 +8,20 @@ use crate::core::commit::{delete_files, replace_files};
 use crate::core::download::download_all;
 use crate::core::error::{Error, FileAction, FileList, Result, file_error};
 use crate::core::launch::{Launch, check_commandline, game_running, launch};
-use crate::core::location::{Folder, check_folder, install_folder};
+use crate::core::location::{Folder, ServerSource, check_folder, choose_server, install_folder};
 use crate::core::lock;
 use crate::core::metadata::{self, Installed, State};
 use crate::core::plan::{
     Damage, GameFile, Plan, damaged, download_size, game_files, plan, size_ok,
 };
 use crate::core::report::{DownloadSize, Event, Report};
-use crate::core::server::{Server, ServerSource, choose_server};
+use crate::core::server::Server;
 use crate::platform;
 
 /// What to do.
 pub enum Command {
     /// Install or update as needed, then start the game.
-    Default,
+    Play,
     /// Install, update, or finish or repair an incomplete install; don't start the game.
     Install,
     /// Update an install if needed; don't start the game.
@@ -107,7 +107,7 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
     // empty. An offline launch never gets here.
     let connect = || Api::connect(server, report);
     match command {
-        Command::Default => start(&install_or_update(&connect(), folder, true, report)?),
+        Command::Play => start(&install_or_update(&connect(), folder, true, report)?),
         Command::Install => install_or_update(&connect(), folder, false, report).map(drop),
         Command::Update if found => install_or_update(&connect(), folder, false, report).map(drop),
         Command::Launch { offline: true } if found => {
