@@ -11,7 +11,11 @@ clap = { version = "4.6.10", features = ["derive"] }
 crc64fast = "1.1.0"
 indicatif = "0.18.6"
 md-5 = "0.11.0"
-ureq = { version = "3.6.0", default-features = false, features = ["json", "rustls", "platform-verifier"] }
+# Not ureq's `rustls` feature: it also builds in root certificates, unused since the system checks
+# certificates. Without it, lancet has to pick the crypto provider, hence the `rustls` dependency:
+# its version has to be the one ureq uses.
+ureq = { version = "3.6.0", default-features = false, features = ["json", "rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 

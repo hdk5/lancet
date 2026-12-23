@@ -1,9 +1,11 @@
 //! The launcher API: signed requests and what they return.
 
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use md5::{Digest, Md5};
+use rustls::crypto::aws_lc_rs;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use ureq::http::StatusCode;
@@ -345,6 +347,7 @@ fn agent(https_only: bool) -> ureq::Agent {
             TlsConfig::builder()
                 .provider(TlsProvider::Rustls)
                 .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(Arc::new(aws_lc_rs::default_provider()))
                 .build(),
         )
         .build()
