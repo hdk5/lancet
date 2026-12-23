@@ -138,7 +138,7 @@ Any other Wine or Proton setup works too: each script is only lancet with a `--c
 
 With umu, run the script from a terminal the first time. Before the game starts, umu downloads the Steam Runtime (and GE-Proton), which takes a few minutes, and in a terminal you see the downloads and Wine's output. Started from a [launcher](#launchers), lancet's window closes a few seconds after umu starts, and nothing shows until the game appears.
 
-lancet won't update while the game is running, and it can see the game running under Wine or Proton too.
+lancet won't start a game that's already running, or change its files, and it can see the game running under Wine or Proton too.
 
 ## Launchers
 
@@ -170,7 +170,7 @@ Or put [make-shortcut.bat](examples/windows/make-shortcut.bat) next to `lancet.e
 
 Common cases:
 
-- **The game is running; close it to update.** lancet never closes the game for you.
+- **The game is running; close it first.** `install`, `update` and `verify` can replace the game's files, so they don't run while it does. lancet never closes the game for you.
 - **Another lancet is already working on this folder.** Wait for it to finish.
 - **Not enough free space.** lancet checks before it downloads anything, but only for its own download, not for what the game downloads later.
 - **The folder holds another server's install.** lancet never switches servers or folders by itself: pass the right `--server` or `--path`.

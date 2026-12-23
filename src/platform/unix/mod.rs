@@ -20,7 +20,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as os;
 
-pub use os::{file_key, is_inside};
+pub use os::file_key;
 
 /// Whether the system runs Windows programs by itself, without Wine or Proton.
 pub const RUNS_WINDOWS_PROGRAMS: bool = false;
@@ -112,11 +112,11 @@ pub fn console_is_own() -> bool {
     io::stdin().is_terminal() && getsid(None).is_ok_and(|sid| sid == getpid())
 }
 
-/// The paths by which [`running_exes`] may list what's in the folder `dir`: executables are
-/// listed with links resolved, so the folder counts by its resolved path too.
-pub(super) fn exe_dirs(dir: PathBuf) -> Vec<PathBuf> {
-    let resolved = fs::canonicalize(&dir).ok();
-    std::iter::once(dir).chain(resolved).collect()
+/// The paths by which [`running_exes`] may list the program at `exe`: executables are listed with
+/// links resolved, so its resolved path counts too.
+pub(super) fn exe_paths(exe: PathBuf) -> Vec<PathBuf> {
+    let resolved = fs::canonicalize(&exe).ok();
+    std::iter::once(exe).chain(resolved).collect()
 }
 
 /// The process IDs and executables of running processes, as far as the current user may see

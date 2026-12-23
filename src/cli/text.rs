@@ -269,7 +269,8 @@ pub fn error(e: &Error) -> String {
             BinaryBytes(*margin),
             BinaryBytes(*free)
         ),
-        Error::GameRunning => "The game is running; close it to update.".into(),
+        Error::AlreadyRunning => "The game is already running.".into(),
+        Error::GameRunning => "The game is running; close it first.".into(),
         Error::DamagedOffline(damage) => format!(
             "{}; run `lancet launch` without --offline to repair the install",
             damage_text(*damage)

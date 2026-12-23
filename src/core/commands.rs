@@ -97,6 +97,16 @@ pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<(
         target: &target,
         new_folder: !dir.exists(),
     });
+    let running = folder
+        .installed()
+        .is_some_and(|installed| game_running(dir, &installed.exe));
+    if running {
+        return Err(match command {
+            Command::Play | Command::Launch { .. } => Error::AlreadyRunning,
+            // They may replace the game's files.
+            Command::Install | Command::Update | Command::Verify => Error::GameRunning,
+        });
+    }
     // Commands that may write lock the install first. A new install's folder is locked once it's
     // created. The lock is held until this returns, so also while a game in the foreground runs.
     let mut lock = InstallLock::new(dir);
@@ -415,7 +425,8 @@ fn apply(
     let server = api.server;
     fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
     lock.hold()?;
-    if game_running(dir) {
+    // Checked again: an incomplete install doesn't say what its executable is, the server does.
+    if game_running(dir, &game.game_start_exe_name) {
         return Err(Error::GameRunning);
     }
     // A new install writes manifest.json first, so an interrupted one is found and resumed as
@@ -438,7 +449,9 @@ mod tests {
 
     use crate::core::api::{Cdn, FileEntry, Manifest};
     use crate::core::launch::CommandlineError;
-    use crate::core::test_util::{Recorder, crc, serve_names, test_game, test_target};
+    use crate::core::test_util::{
+        Recorder, crc, serve_names, start_stand_in, test_game, test_target,
+    };
 
     #[test]
     fn mismatches_stop_before_any_request() {
@@ -497,6 +510,34 @@ mod tests {
         metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
         let installed = Installed::from(&test_game());
         assert_eq!(find().folder.installed(), Some(&installed));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commands_while_the_game_runs() {
+        let dir = test_target("game-running").parent().unwrap().to_path_buf();
+        metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
+        let options = Options {
+            path: Some(dir.clone()),
+            ..Default::default()
+        };
+        let error = |command| run(command, &options, &Recorder::default()).unwrap_err();
+        let offline = || Command::Launch { offline: true };
+
+        let mut game = start_stand_in(&dir.join("Arknights.exe"));
+        let online = Command::Launch { offline: false };
+        let starting = [Command::Play, online, offline()].map(error);
+        let writing = [Command::Install, Command::Update, Command::Verify].map(error);
+        let status = find_target(&options, &Recorder::default());
+        game.kill().unwrap();
+        game.wait().unwrap();
+        for err in starting {
+            assert!(matches!(err, Error::AlreadyRunning), "{err:?}");
+        }
+        for err in writing {
+            assert!(matches!(err, Error::GameRunning), "{err:?}");
+        }
+        assert!(status.is_ok(), "the status only reads");
         fs::remove_dir_all(&dir).unwrap();
     }
 

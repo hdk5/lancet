@@ -251,15 +251,9 @@ pub fn console_is_own() -> bool {
     unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
 }
 
-/// The paths by which [`running_exes`] may list what's in the folder `dir`.
-pub(super) fn exe_dirs(dir: PathBuf) -> Vec<PathBuf> {
-    vec![dir]
-}
-
-/// Whether `path` is inside `dir`, compared by whole path segments, ignoring case.
-pub(super) fn is_inside(path: &Path, dir: &Path) -> bool {
-    let key = |p: &Path| PathBuf::from(file_key(&p.to_string_lossy()));
-    key(path).starts_with(key(dir))
+/// The paths by which [`running_exes`] may list the program at `exe`.
+pub(super) fn exe_paths(exe: PathBuf) -> Vec<PathBuf> {
+    vec![exe]
 }
 
 /// The process IDs and executables of running processes, as far as the current user may see

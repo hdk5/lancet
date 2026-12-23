@@ -53,6 +53,8 @@ pub enum Error {
         margin: u64,
         free: u64,
     },
+    /// The game runs, so it isn't started again.
+    AlreadyRunning,
     /// The game runs, so its files can't be replaced.
     GameRunning,
     /// The install needs a repair, but lancet was told to stay offline.

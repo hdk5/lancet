@@ -3,7 +3,7 @@
 //!
 //! What's here answers a question or does a job. It knows nothing of `core` or `cli`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 mod unix;
@@ -20,33 +20,14 @@ pub use os::{
     held_open, open_exclusive, requires_elevation, start_elevated, user_locale,
 };
 
-/// Whether a running program other than this one has its executable inside `dir`.
-pub fn running_in(dir: &Path) -> bool {
-    let Ok(dir) = std::path::absolute(dir) else {
+/// Whether the program at `exe` is running.
+pub fn is_running(exe: &Path) -> bool {
+    let Ok(exe) = std::path::absolute(exe) else {
         return false;
     };
-    let dirs = os::exe_dirs(dir);
-    let me = std::process::id();
+    let key = |path: &Path| PathBuf::from(file_key(&path.to_string_lossy()));
+    let wanted: Vec<_> = os::exe_paths(exe).iter().map(|path| key(path)).collect();
     os::running_exes()
         .iter()
-        .any(|(pid, exe)| *pid != me && dirs.iter().any(|dir| os::is_inside(exe, dir)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inside_a_folder() {
-        let base = std::env::temp_dir();
-        let dir = base.join("Games").join("Arknights_EN");
-        assert!(os::is_inside(&dir.join("Arknights.exe"), &dir));
-        assert!(os::is_inside(&dir.join("a").join("b.exe"), &dir));
-        assert!(!os::is_inside(
-            &base.join("Games").join("Arknights_ENx").join("a.exe"),
-            &dir
-        ));
-        let other_case = base.join("games").join("ARKNIGHTS_EN").join("a.exe");
-        assert_eq!(os::is_inside(&other_case, &dir), cfg!(windows));
-    }
+        .any(|(_, running)| wanted.contains(&key(running)))
 }

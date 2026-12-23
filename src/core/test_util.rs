@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,23 @@ pub fn copy_program(from: &Path, to: &Path) {
                 .success()
         );
     }
+}
+
+/// Starts a stand-in for a program at `path`, waiting for input that never comes: a copy of
+/// cmd.exe on Windows, of sh elsewhere.
+pub fn start_stand_in(path: &Path) -> Child {
+    let shell = if cfg!(windows) {
+        let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
+        system.join("System32").join("cmd.exe")
+    } else {
+        PathBuf::from("/bin/sh")
+    };
+    copy_program(&shell, path);
+    Command::new(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 /// Whether `check` succeeds within a few seconds. For what a program that another test is just

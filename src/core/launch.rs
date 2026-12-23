@@ -42,11 +42,7 @@ pub fn launch(
     how: Launch,
     report: &dyn Report,
 ) -> Result<()> {
-    let name = if exe.to_lowercase().ends_with(".exe") {
-        exe.to_string()
-    } else {
-        format!("{exe}.exe")
-    };
+    let name = exe_name(exe);
     let path = dir.join(&name);
     let path = std::path::absolute(&path).map_err(file_error(FileAction::Resolve, &path))?;
     let argv = launch_argv(&path, params, how.commandline.unwrap_or_default())?;
@@ -95,6 +91,15 @@ pub fn launch(
         }
     }
     Ok(())
+}
+
+/// The file name of the game's executable `exe`, which may lack its `.exe`.
+fn exe_name(exe: &str) -> String {
+    if exe.to_lowercase().ends_with(".exe") {
+        exe.to_string()
+    } else {
+        format!("{exe}.exe")
+    }
 }
 
 /// The started program, watched for how it exits.
@@ -197,11 +202,10 @@ pub fn split_words(s: &str) -> Result<Vec<String>, CommandlineError> {
     Ok(words)
 }
 
-/// Whether a running program other than this one has its executable inside `dir`,
-/// so lancet.exe may sit in the install folder. The official launcher kills such
-/// programs; lancet leaves that to the user.
-pub fn game_running(dir: &Path) -> bool {
-    platform::running_in(dir)
+/// Whether the game runs from `dir`, by its executable `exe`. The official launcher kills it;
+/// lancet leaves that to the user.
+pub fn game_running(dir: &Path, exe: &str) -> bool {
+    platform::is_running(&dir.join(exe_name(exe)))
 }
 
 #[cfg(test)]
@@ -209,9 +213,8 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::process::{Child, Command, Stdio};
 
-    use crate::core::test_util::{Recorder, copy_program, eventually, test_target};
+    use crate::core::test_util::{Recorder, copy_program, start_stand_in, test_target};
 
     #[cfg(windows)]
     fn detached(commandline: Option<&str>) -> Launch<'_> {
@@ -353,45 +356,19 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Starts a stand-in for the game from `dir`, waiting for input that never comes: a copy of
-    /// cmd.exe on Windows, of sh elsewhere.
-    fn start_stand_in(dir: &Path) -> Child {
-        let (shell, name) = if cfg!(windows) {
-            let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
-            (system.join("System32").join("cmd.exe"), "Game.exe")
-        } else {
-            (PathBuf::from("/bin/sh"), "game")
-        };
-        copy_program(&shell, &dir.join(name));
-        Command::new(dir.join(name))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
     #[test]
     fn running_game_detected() {
-        // This process doesn't count, though its exe is in this folder.
-        let me = std::env::current_exe().unwrap();
-        assert!(eventually(|| !game_running(me.parent().unwrap())));
-
         let dir = test_target("running").parent().unwrap().to_path_buf();
-        let game_dir = dir.join("sub");
-        fs::create_dir(&game_dir).unwrap();
-        let mut game = start_stand_in(&game_dir);
-        let found = (game_running(&game_dir), game_running(&dir));
-        // Same name prefix, but a different folder.
-        let sibling = format!("{}x", game_dir.display());
-        let sibling_found = game_running(Path::new(&sibling));
+        let mut game = start_stand_in(&dir.join("Game.exe"));
+        // With or without `.exe` in its name, but not another program or another folder.
+        let names = ["Game", "Game.exe", "Other"].map(|exe| game_running(&dir, exe));
+        let other_case = game_running(&dir, "GAME.exe");
+        let elsewhere = game_running(&dir.join("sub"), "Game");
         game.kill().unwrap();
         game.wait().unwrap();
-        assert_eq!(
-            found,
-            (true, true),
-            "in the folder, and in a subfolder of it"
-        );
-        assert!(!sibling_found);
+        assert_eq!(names, [true, true, false]);
+        assert_eq!(other_case, cfg!(windows));
+        assert!(!elsewhere);
         fs::remove_dir_all(&dir).unwrap();
     }
 

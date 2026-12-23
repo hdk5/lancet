@@ -10,11 +10,6 @@ pub fn file_key(path: &str) -> String {
     path.to_owned()
 }
 
-/// Whether `path` is inside `dir`, compared by whole path segments.
-pub fn is_inside(path: &Path, dir: &Path) -> bool {
-    path.starts_with(dir)
-}
-
 /// The IDs of running processes.
 pub fn pids() -> Vec<u32> {
     let Ok(entries) = fs::read_dir("/proc") else {
