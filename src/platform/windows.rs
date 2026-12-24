@@ -12,7 +12,7 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 
 use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
@@ -185,8 +185,10 @@ impl Process {
     /// How it exited, if it has.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         // SAFETY: a process handle of ours, open until drop; a timeout of 0 doesn't block.
-        if unsafe { WaitForSingleObject(self.0, 0) } != WAIT_OBJECT_0 {
-            return Ok(None);
+        match unsafe { WaitForSingleObject(self.0, 0) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => return Ok(None),
+            _ => return Err(io::Error::last_os_error()),
         }
         let mut code = 0;
         // SAFETY: as above; the call writes one u32.
@@ -333,6 +335,17 @@ mod tests {
         assert_eq!(status.code(), Some(3));
         assert!(requires_elevation(&io::Error::from_raw_os_error(740)));
         assert!(!requires_elevation(&io::Error::from_raw_os_error(2)));
+    }
+
+    #[test]
+    fn a_failed_wait_is_an_error() {
+        // A handle that doesn't allow waiting for the process, here this one.
+        // SAFETY: no pointers are passed; `Process` closes the handle.
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+        assert!(!handle.is_null());
+        let err = Process(handle).try_wait().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
