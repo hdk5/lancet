@@ -94,8 +94,8 @@ pub fn open_exclusive(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Whether renaming or deleting a file failed because another program holds it open, so it can
-/// work later: access denied, busy, or a sharing or lock violation.
+/// Whether opening, renaming or deleting a file failed because another program holds it open, so
+/// it can work later: access denied, busy, or a sharing or lock violation.
 pub fn held_open(e: &io::Error) -> bool {
     const SHARING: i32 = ERROR_SHARING_VIOLATION as i32;
     const LOCK: i32 = ERROR_LOCK_VIOLATION as i32;

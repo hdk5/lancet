@@ -13,7 +13,7 @@ use crate::core::plan::{GameFile, disk_path};
 use crate::core::report::{Event, Report};
 use crate::platform::{clear_readonly, held_open};
 
-/// How long to keep retrying a rename or a delete that another program blocks.
+/// How long to keep retrying what another program blocks by holding a file open.
 const RETRY_FOR: Duration = Duration::from_secs(10);
 
 /// Once every file is downloaded and checked, moves each `.tmp` over its file. Files without a
@@ -108,7 +108,7 @@ fn remove_empty_folders(dir: &Path, file: &Path) {
 
 /// Runs `op` until it succeeds, fails for another reason than a file held open or locked by
 /// another program, or `RETRY_FOR` has passed, waiting longer each time.
-fn with_retries<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub fn with_retries<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let started = Instant::now();
     let mut wait = Duration::from_millis(50);
     loop {

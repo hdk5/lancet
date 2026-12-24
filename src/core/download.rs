@@ -12,6 +12,7 @@ use ureq::http::header::{CONTENT_RANGE, RANGE};
 use ureq::http::{Response, StatusCode};
 
 use crate::core::api::{Cdn, Release};
+use crate::core::commit::with_retries;
 use crate::core::error::{Error, FileAction, FileError, Result, file_error};
 use crate::core::plan::{GameFile, disk_path};
 use crate::core::report::{Event, Progress, Report};
@@ -226,7 +227,7 @@ impl<'a> Downloader<'a> {
             // A leftover .tmp would replace the good file at the end.
             let tmp = tmp_path(&target);
             if tmp.exists() {
-                fs::remove_file(&tmp).map_err(file_error(FileAction::Delete, &tmp))?;
+                delete_tmp(&tmp)?;
             }
             self.report.progress(Progress::Bytes(file.size));
             return Ok(());
@@ -386,7 +387,7 @@ impl<'a> Partial<'a> {
             partial.delete()?;
         } else if size > 0 {
             // The checksum covers the whole file, so start with the bytes already downloaded.
-            hash_file_into(&mut partial.digest, &partial.tmp)
+            partial.digest = with_retries(|| hash_file(&partial.tmp))
                 .map_err(file_error(FileAction::Read, &partial.tmp))?;
             partial.count(size);
         }
@@ -410,19 +411,19 @@ impl<'a> Partial<'a> {
     }
 
     fn delete(&self) -> Result<(), FileError> {
-        fs::remove_file(&self.tmp).map_err(file_error(FileAction::Delete, &self.tmp))
+        delete_tmp(&self.tmp)
     }
 
     /// The `.tmp`, to add bytes after those so far.
     fn writer(&self) -> Result<File, FileError> {
         let resume = self.size > 0;
-        OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .create(true)
             .write(true)
             .append(resume)
-            .truncate(!resume)
-            .open(&self.tmp)
-            .map_err(file_error(FileAction::Write, &self.tmp))
+            .truncate(!resume);
+        with_retries(|| options.open(&self.tmp)).map_err(file_error(FileAction::Write, &self.tmp))
     }
 
     /// Adds `bytes` through `out`, the [`Partial::writer`].
@@ -475,8 +476,7 @@ fn already_in_place(target: &Path, file: &GameFile) -> bool {
     if !fs::metadata(target).is_ok_and(|m| m.is_file() && m.len() == file.size) {
         return false;
     }
-    let mut digest = crc64fast::Digest::new();
-    hash_file_into(&mut digest, target).is_ok() && digest.sum64() == file.hash
+    hash_file(target).is_ok_and(|digest| digest.sum64() == file.hash)
 }
 
 /// Where `target` is downloaded to, before it replaces the file there.
@@ -486,13 +486,20 @@ pub fn tmp_path(target: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn hash_file_into(digest: &mut crc64fast::Digest, path: &Path) -> io::Result<()> {
+/// Deletes a `.tmp`, retrying for a while if another program, such as antivirus software, holds it
+/// open.
+fn delete_tmp(tmp: &Path) -> Result<(), FileError> {
+    with_retries(|| fs::remove_file(tmp)).map_err(file_error(FileAction::Delete, tmp))
+}
+
+fn hash_file(path: &Path) -> io::Result<crc64fast::Digest> {
+    let mut digest = crc64fast::Digest::new();
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
-            return Ok(());
+            return Ok(digest);
         }
         digest.write(&buf[..n]);
     }
@@ -623,6 +630,49 @@ mod tests {
             "a short download is kept for resuming"
         );
         fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_tmp_held_open_is_retried() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = test_target("held-tmp").parent().unwrap().to_path_buf();
+        // The test server sends each file's name as its content.
+        let files = ["in-place", "partial", "too-big", "empty"].map(|name| GameFile {
+            path: name.into(),
+            hash: crc(name.as_bytes()),
+            size: name.len() as u64,
+        });
+        fs::write(dir.join("in-place"), "in-place").unwrap();
+        let held = [
+            ("in-place", "in"),
+            ("partial", "par"),
+            ("too-big", "too-big-by-far"),
+            ("empty", ""),
+        ]
+        .map(|(name, content)| {
+            let tmp = tmp_path(&dir.join(name));
+            fs::write(&tmp, content).unwrap();
+            let mut options = OpenOptions::new();
+            options.read(true).share_mode(0).open(&tmp).unwrap()
+        });
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let files: Vec<&GameFile> = files.iter().collect();
+        let release = release_from(&serve_names());
+        let report = Recorder::default();
+        let downloaded = download_all(&test_client(), &release, &files, &dir, &report).unwrap();
+        closer.join().unwrap();
+        assert_eq!(downloaded, 3);
+        replace_files(&dir, &files).unwrap();
+        for file in files {
+            let content = fs::read_to_string(dir.join(&file.path)).unwrap();
+            assert_eq!(content, file.path);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -774,15 +824,13 @@ mod tests {
     #[test]
     fn disk_errors_stop_everything() {
         let dir = test_target("disk-error").parent().unwrap().to_path_buf();
-        // A folder where a .tmp should be: it can't be written. Retrying wouldn't help, so there's
-        // no retry (that would take a minute). The files are empty, so nothing is requested either.
-        for i in 0..3 {
-            fs::create_dir_all(dir.join(format!("{i}.tmp/x"))).unwrap();
-        }
+        // No system allows a zero character in a name, so the files can't be written. Retrying
+        // wouldn't help, so there's no retry (that would take a minute). The files are empty, so
+        // nothing is requested either.
         let nowhere = release_from("http://127.0.0.1:1");
         let files: Vec<GameFile> = (0..3)
             .map(|i| GameFile {
-                path: i.to_string(),
+                path: format!("{i}\0"),
                 hash: 0,
                 size: 0,
             })
