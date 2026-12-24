@@ -279,9 +279,10 @@ fn size_of(files: &[&GameFile], total: usize, dir: &Path) -> DownloadSize {
     }
 }
 
-/// The old file list, chosen as the official launcher does: if the local
-/// `manifest.json` header is valid, that version's file list from the server; otherwise the
-/// local entries with a valid `vc`. Empty if neither gives anything: then nothing is deleted.
+/// The old file list: if the local `manifest.json` header is valid, that version's file list from
+/// the server, as the official launcher does. Without a valid header, or if the server doesn't
+/// give the list, the local entries with a valid `vc`: the update overwrites them, so files not
+/// deleted now would stay for good. Empty if there are none: then nothing is deleted.
 /// `latest` is the file list of the version in `game`. A list with a bad path is an error.
 fn old_list(
     api: &Api,
@@ -290,29 +291,28 @@ fn old_list(
     dir: &Path,
     report: &dyn Report,
 ) -> Result<Vec<GameFile>> {
-    let Some(ManifestHeader { version, basis }) = metadata::manifest_header(dir) else {
-        return game_files(&metadata::old_files(dir)).map_err(|error| Error::FileList {
-            list: FileList::Local(dir.to_path_buf()),
-            error,
-        });
-    };
-    if version == game.game_latest_version && basis == game.game_latest_file_path {
-        return Ok(latest.to_vec());
-    }
-    report.event(Event::GettingFileList { version: &version });
-    match api.file_list(&version, &basis) {
-        Ok(manifest) => game_files(&manifest.file).map_err(|error| Error::FileList {
-            list: FileList::Version(version),
-            error,
-        }),
-        Err(e) => {
-            report.event(Event::NoOldFileList {
+    if let Some(ManifestHeader { version, basis }) = metadata::manifest_header(dir) {
+        if version == game.game_latest_version && basis == game.game_latest_file_path {
+            return Ok(latest.to_vec());
+        }
+        report.event(Event::GettingFileList { version: &version });
+        match api.file_list(&version, &basis) {
+            Ok(manifest) => {
+                return game_files(&manifest.file).map_err(|error| Error::FileList {
+                    list: FileList::Version(version),
+                    error,
+                });
+            }
+            Err(e) => report.event(Event::NoOldFileList {
                 version: &version,
                 error: &e,
-            });
-            Ok(Vec::new())
+            }),
         }
     }
+    game_files(&metadata::old_files(dir)).map_err(|error| Error::FileList {
+        list: FileList::Local(dir.to_path_buf()),
+        error,
+    })
 }
 
 /// Free space on the drive `dir` is or will be on, from its closest existing folder.
@@ -450,7 +450,7 @@ mod tests {
     use crate::core::api::{Cdn, FileEntry, Manifest};
     use crate::core::launch::CommandlineError;
     use crate::core::test_util::{
-        Recorder, crc, serve_names, start_stand_in, test_game, test_target,
+        Recorder, crc, serve, serve_names, start_stand_in, test_game, test_target,
     };
 
     #[test]
@@ -617,6 +617,36 @@ mod tests {
         apply(&api, &game, &release, &plan, &mut lock, &report).unwrap();
         assert_eq!(metadata::state(&dir, Server::EN), complete());
         drop(lock);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_files_are_known_without_the_server() {
+        let dir = test_target("old-list").parent().unwrap().to_path_buf();
+        let entry = |path: &str| FileEntry {
+            path: path.into(),
+            hash: "1".into(),
+            size: "1".into(),
+        };
+        let old_game = GameConfig {
+            game_latest_version: "042.0.0".into(),
+            ..test_game()
+        };
+        let entries = [entry("/kept"), entry("/gone")];
+        metadata::write_manifest(&dir, Server::EN, &old_game, &entries).unwrap();
+        // A proxy that refuses every connection, so the real server is never asked.
+        let (proxy, requests) = serve(vec![("403 Forbidden", "", b"")]);
+        let report = Recorder::default();
+        let mut api = Api::for_tests(Server::EN, &report);
+        api.client = ureq::Agent::config_builder()
+            .proxy(Some(ureq::Proxy::new(&proxy).unwrap()))
+            .build()
+            .into();
+
+        let latest = game_files(&[entry("/kept")]).unwrap();
+        let old = old_list(&api, &test_game(), &latest, &dir, &report).unwrap();
+        assert_eq!(plan(&latest, &old, &dir).delete, ["gone"]);
+        assert_eq!(requests.join().unwrap().len(), 1, "the server comes first");
         fs::remove_dir_all(&dir).unwrap();
     }
 

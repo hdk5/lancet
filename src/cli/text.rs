@@ -87,7 +87,7 @@ pub fn event(event: &Event) -> (Kind, String) {
         }
         Event::NoOldFileList { version, error: e } => {
             let text = format!(
-                "Couldn't get the file list of {version}, so no old files will be deleted: {}",
+                "Couldn't get the file list of {version}, using the one in manifest.json: {}",
                 error(e)
             );
             (Warning, text)

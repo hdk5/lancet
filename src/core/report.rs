@@ -45,7 +45,7 @@ pub enum Event<'a> {
     GettingFileList {
         version: &'a str,
     },
-    /// It couldn't be read, so none of that version's files are deleted.
+    /// The server didn't give it, so the list in the local `manifest.json` is used.
     NoOldFileList {
         version: &'a str,
         error: &'a Error,
