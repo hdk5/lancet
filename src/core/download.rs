@@ -12,8 +12,8 @@ use ureq::http::header::{CONTENT_RANGE, RANGE};
 use ureq::http::{Response, StatusCode};
 
 use crate::core::api::{Cdn, Release};
-use crate::core::commit::with_retries;
 use crate::core::error::{Error, FileAction, FileError, Result, file_error};
+use crate::core::files::{remove_file, tmp_path, with_retries};
 use crate::core::plan::{GameFile, disk_path};
 use crate::core::report::{Event, Progress, Report};
 
@@ -225,10 +225,7 @@ impl<'a> Downloader<'a> {
             self.report
                 .event(Event::AlreadyInPlace { path: &file.path });
             // A leftover .tmp would replace the good file at the end.
-            let tmp = tmp_path(&target);
-            if tmp.exists() {
-                delete_tmp(&tmp)?;
-            }
+            remove_file(&tmp_path(&target))?;
             self.report.progress(Progress::Bytes(file.size));
             return Ok(());
         }
@@ -411,7 +408,7 @@ impl<'a> Partial<'a> {
     }
 
     fn delete(&self) -> Result<(), FileError> {
-        delete_tmp(&self.tmp)
+        remove_file(&self.tmp).map(drop)
     }
 
     /// The `.tmp`, to add bytes after those so far.
@@ -477,19 +474,6 @@ fn already_in_place(target: &Path, file: &GameFile) -> bool {
         return false;
     }
     hash_file(target).is_ok_and(|digest| digest.sum64() == file.hash)
-}
-
-/// Where `target` is downloaded to, before it replaces the file there.
-pub fn tmp_path(target: &Path) -> PathBuf {
-    let mut name = target.as_os_str().to_owned();
-    name.push(".tmp");
-    PathBuf::from(name)
-}
-
-/// Deletes a `.tmp`, retrying for a while if another program, such as antivirus software, holds it
-/// open.
-fn delete_tmp(tmp: &Path) -> Result<(), FileError> {
-    with_retries(|| fs::remove_file(tmp)).map_err(file_error(FileAction::Delete, tmp))
 }
 
 fn hash_file(path: &Path) -> io::Result<crc64fast::Digest> {

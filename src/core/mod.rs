@@ -12,6 +12,7 @@ mod commands;
 mod commit;
 mod download;
 mod error;
+mod files;
 mod launch;
 mod location;
 mod lock;

@@ -6,7 +6,7 @@ use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
 
 use crate::core::api::FileEntry;
-use crate::core::download::tmp_path;
+use crate::core::files::tmp_path;
 use crate::core::metadata;
 use crate::platform::find_name;
 

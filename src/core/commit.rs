@@ -1,20 +1,12 @@
-//! The commit: moving downloaded files into place and deleting what's gone,
-//! with the read-only handling and the retries both need.
+//! The commit: moving downloaded files into place and deleting what's gone.
 
 use std::fs;
-use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::thread;
-use std::time::{Duration, Instant};
 
-use crate::core::download::tmp_path;
 use crate::core::error::{FileAction, FileError, file_error};
+use crate::core::files::{remove_file, replace, tmp_path};
 use crate::core::plan::{GameFile, disk_path};
 use crate::core::report::{Event, Report};
-use crate::platform::{clear_readonly, held_open};
-
-/// How long to keep retrying what another program blocks by holding a file open.
-const RETRY_FOR: Duration = Duration::from_secs(10);
 
 /// Once every file is downloaded and checked, moves each `.tmp` over its file. Files without a
 /// `.tmp` were found already in place by the skip rule.
@@ -28,15 +20,6 @@ pub fn replace_files(dir: &Path, files: &[&GameFile]) -> Result<(), FileError> {
         replace(&tmp, &target).map_err(file_error(FileAction::Replace, &target))?;
     }
     Ok(())
-}
-
-/// Renames `from` over `to`, clearing `to`'s read-only attribute first, and retrying for a
-/// while if another program, such as antivirus software, holds either open.
-pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(to) {
-        clear_readonly(to, &meta);
-    }
-    with_retries(|| fs::rename(from, to))
 }
 
 /// Deletes the files in `delete`, then any `<path>.tmp` still there whose `<path>` is in
@@ -75,23 +58,6 @@ pub fn delete_files(
     Ok(())
 }
 
-/// Deletes the file at `path`, if there is one, and returns its size. A folder there is left
-/// alone.
-fn remove_file(path: &Path) -> Result<Option<u64>, FileError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => return Ok(None),
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(file_error(FileAction::Delete, path)(e)),
-    };
-    clear_readonly(path, &meta);
-    match with_retries(|| fs::remove_file(path)) {
-        Ok(()) => Ok(Some(meta.len())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(file_error(FileAction::Delete, path)(e)),
-    }
-}
-
 /// Deletes the folders between `file` and the install folder `dir` that are empty, going up
 /// from `file` and stopping at the first one that isn't. A link or junction stops it too: it's
 /// never followed or deleted.
@@ -103,22 +69,6 @@ fn remove_empty_folders(dir: &Path, file: &Path) {
             break;
         }
         parent = folder.parent();
-    }
-}
-
-/// Runs `op` until it succeeds, fails for another reason than a file held open or locked by
-/// another program, or `RETRY_FOR` has passed, waiting longer each time.
-pub fn with_retries<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let started = Instant::now();
-    let mut wait = Duration::from_millis(50);
-    loop {
-        match op() {
-            Err(e) if held_open(&e) && started.elapsed() + wait < RETRY_FOR => {
-                thread::sleep(wait);
-                wait = (wait * 2).min(Duration::from_secs(1));
-            }
-            result => return result,
-        }
     }
 }
 
@@ -171,56 +121,6 @@ mod tests {
         fs::write(dir.join("x.dll.tmp"), "new").unwrap();
         replace_files(&dir, &[&file]).unwrap();
         assert_eq!(fs::read(dir.join("x.dll")).unwrap(), b"new");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn retries_only_blocked_files() {
-        let mut calls = 0;
-        let result: io::Result<()> = with_retries(|| {
-            calls += 1;
-            Err(io::Error::from(ErrorKind::NotFound))
-        });
-        assert!(result.is_err());
-        assert_eq!(calls, 1);
-
-        // Access denied means a file held open only on Windows; elsewhere it's final.
-        let mut calls = 0;
-        let result = with_retries(|| {
-            calls += 1;
-            match calls {
-                1 | 2 => Err(io::Error::from(ErrorKind::PermissionDenied)),
-                _ => Ok(()),
-            }
-        });
-        if cfg!(windows) {
-            result.unwrap();
-            assert_eq!(calls, 3);
-        } else {
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
-            assert_eq!(calls, 1);
-        }
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn a_file_held_open_is_retried() {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let dir = test_target("held").parent().unwrap().to_path_buf();
-        let path = dir.join("held.dll");
-        fs::write(&path, "x").unwrap();
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&path)
-            .unwrap();
-        let closer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            drop(held);
-        });
-        assert_eq!(remove_file(&path).unwrap(), Some(1));
-        closer.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

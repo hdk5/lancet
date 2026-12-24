@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::core::api::{FileEntry, GameConfig};
 use crate::core::error::{FileAction, FileError, file_error};
+use crate::core::files::{replace, tmp_path};
 use crate::core::server::Server;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
@@ -300,7 +301,7 @@ fn read_object(path: &Path) -> Option<Map<String, Value>> {
 /// renamed over `path`, so `path` is always either the old file or the new one. The temporary
 /// file is `<path>.tmp`, as the official launcher names its own; the two never run at once.
 fn write_json(path: &Path, value: &impl Serialize) -> Result<(), FileError> {
-    let tmp = crate::core::download::tmp_path(path);
+    let tmp = tmp_path(path);
     let write = || -> std::io::Result<()> {
         let text = serde_json::to_string_pretty(value)?;
         let mut file = fs::File::create(&tmp)?;
@@ -308,7 +309,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<(), FileError> {
         file.sync_all()
     };
     write().map_err(file_error(FileAction::Write, &tmp))?;
-    crate::core::commit::replace(&tmp, path).map_err(file_error(FileAction::Write, path))
+    replace(&tmp, path).map_err(file_error(FileAction::Write, path))
 }
 
 #[cfg(test)]
