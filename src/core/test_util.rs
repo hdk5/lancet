@@ -7,7 +7,10 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+
 use crate::core::api::GameConfig;
+use crate::core::server::Server;
 
 pub fn test_game() -> GameConfig {
     GameConfig {
@@ -18,6 +21,15 @@ pub fn test_game() -> GameConfig {
         game_start_params: vec![],
         game_uninstall_script: String::new(),
     }
+}
+
+/// A server like EN, but with its API at `url`, and without an update feed.
+pub fn test_server(url: &str) -> &'static Server {
+    Box::leak(Box::new(Server {
+        api: String::from(url).leak(),
+        launcher_feed: "",
+        ..*Server::EN
+    }))
 }
 
 pub fn crc(data: &[u8]) -> u64 {
@@ -152,23 +164,90 @@ pub fn serve(responses: Vec<Response>) -> (String, thread::JoinHandle<Vec<String
 /// Serves any number of HTTP requests on a local port; each response body is the requested
 /// file name. Returns the base URL.
 pub fn serve_names() -> String {
+    serve_with(|_, path| file_name(path).into())
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+/// A reply of the launcher API that carries `data`.
+fn api_reply(data: Value) -> String {
+    json!({"code": 200, "msg": "", "data": data}).to_string()
+}
+
+/// Runs a server whose API refuses every request. Returns its URL.
+pub fn serve_refusals() -> String {
+    serve_with(|_, _| json!({"code": 100400, "msg": "no"}).to_string())
+}
+
+/// Runs a server, API and CDN in one, for a game with these versions, each with its files; the
+/// last one is the latest. Each file's content is its name. Returns the URL.
+pub fn serve_game(versions: &'static [(&str, &[&str])]) -> String {
+    serve_with(move |url, path| {
+        // The file list of a version is found by its version and `game_latest_file_path`, which
+        // here are the same.
+        let list = |version: &str| versions.iter().find(|(v, _)| *v == version);
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        match path {
+            "/api/launcher/game/config" => {
+                let (latest, _) = versions.last().unwrap();
+                api_reply(json!({
+                    "game_latest_version": latest,
+                    "game_latest_file_path": latest,
+                    "game_start_exe_name": "Arknights",
+                }))
+            }
+            "/api/launcher/advanced/game/download/cdn" => {
+                api_reply(json!({"primary_cdn": url, "back_up_cdn": url}))
+            }
+            "/api/launcher/game/config/json" => {
+                let known = versions
+                    .iter()
+                    .find(|(v, _)| query == format!("version={v}&file_path={v}"));
+                let url = known.map_or(String::new(), |(v, _)| format!("{url}/lists/{v}"));
+                api_reply(json!({"url": url}))
+            }
+            _ => match path.strip_prefix("/lists/").and_then(list) {
+                Some((_, files)) => {
+                    let files = files.iter().map(|path| {
+                        let content = file_name(path);
+                        json!({
+                            "path": path,
+                            "hash": crc(content.as_bytes()).to_string(),
+                            "size": content.len().to_string(),
+                        })
+                    });
+                    json!({"source": "/src", "file": files.collect::<Vec<_>>()}).to_string()
+                }
+                None => file_name(path).into(),
+            },
+        }
+    })
+}
+
+/// Serves any number of HTTP requests on a local port with what `answer` gives for the base URL
+/// and the requested path. Returns the base URL.
+fn serve_with(answer: impl Fn(&str, &str) -> String + Clone + Send + 'static) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
+            let (answer, base) = (answer.clone(), base.clone());
             thread::spawn(move || {
                 let mut request = [0u8; 4096];
                 let n = stream.read(&mut request).unwrap();
                 let request = String::from_utf8_lossy(&request[..n]);
                 let path = request.split(' ').nth(1).unwrap_or_default();
-                let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                let body = answer(&base, path);
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    name.len()
+                    body.len()
                 );
                 stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(name.as_bytes()).unwrap();
+                stream.write_all(body.as_bytes()).unwrap();
             });
         }
     });

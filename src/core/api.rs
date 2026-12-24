@@ -139,8 +139,10 @@ pub struct Api<'a> {
 impl<'a> Api<'a> {
     /// Gets ready for requests to `server`: reads the official launcher's current version from its
     /// update feed. If the feed can't be read, requests carry `FALLBACK_LAUNCHER_VERSION`.
+    ///
+    /// Everything goes over HTTPS, as the API itself does. Only tests have a server without it.
     pub fn connect(server: &'static Server, report: &'a dyn Report) -> Self {
-        let client = agent(true);
+        let client = agent(server.api.starts_with("https://"));
         let url = server.launcher_feed;
         let version = read_feed(&client, url)
             .map_err(FeedError::Request)
@@ -157,18 +159,6 @@ impl<'a> Api<'a> {
             client,
             server,
             launcher_version: version.unwrap_or_else(|_| FALLBACK_LAUNCHER_VERSION.into()),
-            report,
-        }
-    }
-
-    /// An API that reads no feed, with a client that can also use the plain-HTTP servers tests run
-    /// on this computer.
-    #[cfg(test)]
-    pub fn for_tests(server: &'static Server, report: &'a dyn Report) -> Self {
-        Api {
-            client: test_client(),
-            server,
-            launcher_version: FALLBACK_LAUNCHER_VERSION.into(),
             report,
         }
     }
@@ -390,7 +380,7 @@ fn auth_header(tag: &str, version: &str, time: u64) -> String {
 mod tests {
     use super::*;
 
-    use crate::core::test_util::{Recorder, serve};
+    use crate::core::test_util::{Recorder, serve, test_server};
 
     #[test]
     fn api_replies() {
@@ -434,7 +424,7 @@ mod tests {
         let get = |responses| {
             let (url, server) = serve(responses);
             let report = Recorder::default();
-            let api = Api::for_tests(Server::EN, &report);
+            let api = Api::connect(test_server(&url), &report);
             let result = with_retries(&report, || api.request::<Cdn>(&url, &[]));
             // The server ends once every response is sent: each was asked for.
             let requests = server.join().unwrap().len();

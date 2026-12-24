@@ -449,8 +449,10 @@ mod tests {
 
     use crate::core::api::{Cdn, FileEntry, Manifest};
     use crate::core::launch::CommandlineError;
+    use crate::core::location::FolderSource;
     use crate::core::test_util::{
-        Recorder, crc, serve, serve_names, start_stand_in, test_game, test_target,
+        Recorder, crc, serve, serve_game, serve_names, serve_refusals, start_stand_in, test_game,
+        test_server, test_target,
     };
 
     #[test]
@@ -576,7 +578,7 @@ mod tests {
         assert_eq!(plan.download.len(), 2);
 
         let report = Recorder::default();
-        let api = Api::for_tests(Server::EN, &report);
+        let api = Api::connect(test_server(""), &report);
         let mut lock = InstallLock::new(&dir);
         let downloaded = apply(&api, &game, &release, &plan, &mut lock, &report).unwrap();
         let second = InstallLock::new(&dir).hold();
@@ -634,19 +636,124 @@ mod tests {
         };
         let entries = [entry("/kept"), entry("/gone")];
         metadata::write_manifest(&dir, Server::EN, &old_game, &entries).unwrap();
-        // A proxy that refuses every connection, so the real server is never asked.
-        let (proxy, requests) = serve(vec![("403 Forbidden", "", b"")]);
+        let (url, requests) = serve(vec![("200 OK", "", br#"{"code":100400,"msg":"no"}"#)]);
         let report = Recorder::default();
-        let mut api = Api::for_tests(Server::EN, &report);
-        api.client = ureq::Agent::config_builder()
-            .proxy(Some(ureq::Proxy::new(&proxy).unwrap()))
-            .build()
-            .into();
+        let api = Api::connect(test_server(&url), &report);
 
         let latest = game_files(&[entry("/kept")]).unwrap();
         let old = old_list(&api, &test_game(), &latest, &dir, &report).unwrap();
         assert_eq!(plan(&latest, &old, &dir).delete, ["gone"]);
         assert_eq!(requests.join().unwrap().len(), 1, "the server comes first");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Records what was decided.
+    #[derive(Default)]
+    struct Decisions(std::sync::Mutex<Vec<&'static str>>);
+
+    impl Report for Decisions {
+        fn event(&self, event: Event<'_>) {
+            let decision = match event {
+                Event::NoUpdateCheck(_) => "no update check",
+                Event::UpToDate { .. } => "up to date",
+                Event::Repairing(_) => "repair",
+                Event::Updating { .. } => "update",
+                Event::Resuming { .. } => "resume",
+                Event::Installing { .. } => "install",
+                Event::Done => "done",
+                _ => return,
+            };
+            self.0.lock().unwrap().push(decision);
+        }
+
+        fn progress(&self, _: crate::core::report::Progress) {}
+    }
+
+    /// Runs `install_or_update` for the folder `dir` with the server at `url`. Returns the version
+    /// installed then, and what was decided.
+    fn decide(url: &str, dir: &Path, launching: bool) -> (Result<String>, Vec<&'static str>) {
+        let report = Decisions::default();
+        let folder = Folder {
+            dir: dir.to_path_buf(),
+            source: FolderSource::Given,
+            state: metadata::state(dir, Server::EN),
+        };
+        let api = Api::connect(test_server(url), &report);
+        let mut lock = InstallLock::new(dir);
+        let result = install_or_update(&api, &folder, &mut lock, launching, &report);
+        let decisions = report.0.into_inner().unwrap();
+        (result.map(|installed| installed.version), decisions)
+    }
+
+    #[test]
+    fn installs_updates_and_repairs() {
+        const OLD: (&str, &[&str]) = ("042.0.0", &["/kept", "/gone"]);
+        const NEW: (&str, &[&str]) = ("043.0.0", &["/kept", "/new"]);
+        let old = serve_game(&[OLD]);
+        let new = serve_game(&[OLD, NEW]);
+        let dir = test_target("decisions").parent().unwrap().to_path_buf();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+        let check = |url: &str, launching, version: &str, decisions: &[&str]| {
+            let (result, decided) = decide(url, &dir, launching);
+            assert_eq!((result.unwrap().as_str(), &*decided), (version, decisions));
+        };
+
+        check(&old, false, "042.0.0", &["install", "done"]);
+        assert!(read("kept").is_some() && read("gone").is_some());
+        check(&old, false, "042.0.0", &["up to date"]);
+        check(&old, true, "042.0.0", &["up to date"]);
+
+        check(&new, true, "043.0.0", &["update", "done"]);
+        assert!(read("new").is_some() && read("gone").is_none());
+        // Never back to an older version.
+        check(&old, true, "043.0.0", &["up to date"]);
+
+        // Only before a launch are the files checked, and damage repaired.
+        fs::remove_file(dir.join("new")).unwrap();
+        check(&new, false, "043.0.0", &["up to date"]);
+        assert_eq!(read("new"), None);
+        check(&new, true, "043.0.0", &["up to date", "repair", "done"]);
+        assert_eq!(read("new").as_deref(), Some("new"));
+
+        // An incomplete install: every file's checksum is checked, not only its size.
+        fs::remove_file(dir.join(metadata::CONFIG_FILE)).unwrap();
+        fs::write(dir.join("kept"), "tpek").unwrap();
+        check(&new, false, "043.0.0", &["resume", "done"]);
+        assert_eq!(read("kept").as_deref(), Some("kept"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn without_the_server_only_a_good_install_starts() {
+        let url = serve_refusals();
+        let dir = test_target("no-server").parent().unwrap().to_path_buf();
+        // Nothing installed.
+        for launching in [false, true] {
+            let (result, decisions) = decide(&url, &dir, launching);
+            assert!(matches!(result, Err(Error::Request(_))), "{result:?}");
+            assert!(decisions.is_empty());
+        }
+        let (result, _) = decide(&serve_game(&[("043.0.0", &["/file"])]), &dir, false);
+        result.unwrap();
+
+        let (result, decisions) = decide(&url, &dir, true);
+        assert_eq!(result.unwrap(), "043.0.0");
+        assert_eq!(decisions, ["no update check"]);
+        // An update was asked for, so it's an error that there's none.
+        let (result, _) = decide(&url, &dir, false);
+        assert!(matches!(result, Err(Error::Request(_))), "{result:?}");
+
+        fs::remove_file(dir.join("file")).unwrap();
+        let (result, decisions) = decide(&url, &dir, true);
+        assert!(
+            matches!(result, Err(Error::DamagedNoServer(Damage::Files(1)))),
+            "{result:?}"
+        );
+        assert_eq!(decisions, ["no update check"]);
+        // An incomplete install.
+        fs::remove_file(dir.join(metadata::CONFIG_FILE)).unwrap();
+        let (result, _) = decide(&url, &dir, true);
+        assert!(matches!(result, Err(Error::Request(_))), "{result:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -703,7 +810,7 @@ mod tests {
         let plan = plan(&files, &old, &dir);
 
         let report = Recorder::default();
-        let api = Api::for_tests(Server::EN, &report);
+        let api = Api::connect(test_server(""), &report);
         let mut lock = InstallLock::new(&dir);
         apply(&api, &test_game(), &release, &plan, &mut lock, &report).unwrap();
         drop(lock);
@@ -757,7 +864,7 @@ mod tests {
         let files = game_files(&release.manifest.file).unwrap();
         let plan = plan(&files, &[], &dir);
         let report = Recorder::default();
-        let api = Api::for_tests(Server::EN, &report);
+        let api = Api::connect(test_server(""), &report);
         let game = test_game();
         let mut lock = InstallLock::new(&dir);
         apply(&api, &game, &release, &plan, &mut lock, &report).unwrap_err();

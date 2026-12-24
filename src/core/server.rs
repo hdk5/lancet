@@ -80,6 +80,16 @@ mod tests {
     }
 
     #[test]
+    fn addresses_are_https() {
+        // The client only insists on HTTPS if these do.
+        for server in Server::ALL {
+            for url in [server.api, server.launcher_feed] {
+                assert!(url.starts_with("https://"), "{url}");
+            }
+        }
+    }
+
+    #[test]
     fn server_for_locale() {
         assert_eq!(Server::for_locale("ja-JP"), Server::JP);
         assert_eq!(Server::for_locale("ko"), Server::KR);
