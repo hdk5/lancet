@@ -878,12 +878,12 @@ mod tests {
                 .filter(|f| f.size > 0)
                 .min_by_key(|f| f.size)
                 .unwrap();
-            let dir = test_target(&format!("live-{}", server.name()))
+            let dir = test_target(&format!("live-{}", server.name))
                 .parent()
                 .unwrap()
                 .to_path_buf();
             download_all(&api.client, &release, &[file], &dir, &report).unwrap();
-            assert_eq!(report.bytes(), file.size, "{} {}", server.name(), file.path);
+            assert_eq!(report.bytes(), file.size, "{} {}", server.name, file.path);
             fs::remove_dir_all(&dir).unwrap();
         }
     }

@@ -138,7 +138,7 @@ pub struct FileEntry {
 pub struct Api<'a> {
     /// Also downloads files from the CDNs.
     pub client: ureq::Agent,
-    pub server: Server,
+    pub server: &'static Server,
     /// The official launcher's version, sent in signed requests as the official launcher does.
     launcher_version: String,
     report: &'a dyn Report,
@@ -147,9 +147,9 @@ pub struct Api<'a> {
 impl<'a> Api<'a> {
     /// Gets ready for requests to `server`: reads the official launcher's current version from its
     /// update feed. If the feed can't be read, requests carry `FALLBACK_LAUNCHER_VERSION`.
-    pub fn connect(server: Server, report: &'a dyn Report) -> Self {
+    pub fn connect(server: &'static Server, report: &'a dyn Report) -> Self {
         let client = agent(true);
-        let url = server.launcher_feed();
+        let url = server.launcher_feed;
         let version = read_feed(&client, url)
             .map_err(FeedError::Request)
             .and_then(|feed| feed_version(&feed).ok_or(FeedError::NoVersion));
@@ -172,7 +172,7 @@ impl<'a> Api<'a> {
     /// An API that reads no feed, with a client that can also use the plain-HTTP servers tests run
     /// on this computer.
     #[cfg(test)]
-    pub fn for_tests(server: Server, report: &'a dyn Report) -> Self {
+    pub fn for_tests(server: &'static Server, report: &'a dyn Report) -> Self {
         Api {
             client: test_client(),
             server,
@@ -217,7 +217,7 @@ impl<'a> Api<'a> {
 
     /// GET an API endpoint and unwrap its `{code, msg, data}` envelope. ureq encodes the `query`.
     fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
-        let url = format!("{}{path}", self.server.api());
+        let url = format!("{}{path}", self.server.api);
         let data = with_retries(self.report, || self.request(&url, query))?;
         Ok(data)
     }
@@ -238,7 +238,7 @@ impl<'a> Api<'a> {
             .build()
             .header(
                 "Authorization",
-                auth_header(self.server.tag(), &self.launcher_version, unix_time()),
+                auth_header(self.server.tag, &self.launcher_version, unix_time()),
             )
             .call()?;
         let status = response.status();
@@ -546,13 +546,13 @@ mod tests {
         let client = agent(true);
         for server in Server::ALL {
             let feed = client
-                .get(server.launcher_feed())
+                .get(server.launcher_feed)
                 .call()
                 .unwrap()
                 .body_mut()
                 .read_to_string()
                 .unwrap();
-            assert!(feed_version(&feed).is_some(), "{}: {feed}", server.name());
+            assert!(feed_version(&feed).is_some(), "{}: {feed}", server.name);
         }
     }
 }

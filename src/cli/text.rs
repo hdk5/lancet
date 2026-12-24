@@ -39,7 +39,7 @@ pub fn event(event: &Event) -> (Kind, String) {
             let note = if *new_folder { " (new folder)" } else { "" };
             let text = format!(
                 "Server:   {} ({})\nLocation: {}{note}",
-                target.server.name(),
+                target.server.name,
                 server_source(&target.source),
                 target.folder.dir.display()
             );
@@ -49,7 +49,7 @@ pub fn event(event: &Event) -> (Kind, String) {
             let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
             let text = format!(
                 "Several complete {} installs found: {}; using the first",
-                server.tag(),
+                server.tag,
                 dirs.join(", ")
             );
             (Warning, text)
@@ -95,21 +95,21 @@ pub fn event(event: &Event) -> (Kind, String) {
 
         Event::NoUpdateCheck(e) => (Warning, format!("Couldn't check for updates: {}", error(e))),
         Event::UpToDate { server, version } => {
-            (Info, format!("{} {version} is up to date", server.tag()))
+            (Info, format!("{} {version} is up to date", server.tag))
         }
         Event::Repairing(damage) => (
             Info,
             format!("Repairing the install ({})", damage_text(*damage)),
         ),
         Event::Updating { server, from, to } => {
-            (Info, format!("Updating {} {from} to {to}", server.tag()))
+            (Info, format!("Updating {} {from} to {to}", server.tag))
         }
         Event::Resuming { server } => (
             Info,
-            format!("Finishing or repairing the {} install", server.tag()),
+            format!("Finishing or repairing the {} install", server.tag),
         ),
         Event::Installing { server, version } => {
-            (Info, format!("Installing {} {version}", server.tag()))
+            (Info, format!("Installing {} {version}", server.tag))
         }
         Event::Verifying {
             server,
@@ -117,7 +117,7 @@ pub fn event(event: &Event) -> (Kind, String) {
             to,
             files,
         } => {
-            let tag = server.tag();
+            let tag = server.tag;
             let text = match from {
                 Some(from) => {
                     format!("Updating {tag} {from} to {to}, checking all files ({files})")
@@ -241,7 +241,7 @@ pub fn error(e: &Error) -> String {
         }
         Error::NotInstalled { server, dir } => format!(
             "no {} install in {}; run `lancet install`, or give its folder with --path",
-            server.tag(),
+            server.tag,
             dir.display()
         ),
         Error::WrongServer {
@@ -250,11 +250,11 @@ pub fn error(e: &Error) -> String {
             server,
             server_source,
             ..
-        } => wrong_server(dir, tag, *server, server_source),
+        } => wrong_server(dir, tag, server, server_source),
         Error::FolderInUse { server, dir } => format!(
             "{} holds other files and no {} install; choose another folder with --path",
             dir.display(),
-            server.tag()
+            server.tag
         ),
         Error::Locked { dir } => {
             format!("Another lancet is already working on {}.", dir.display())
@@ -331,7 +331,7 @@ fn server_source(source: &ServerSource) -> String {
         ServerSource::Given => "from --server".into(),
         ServerSource::Install => "install found".into(),
         ServerSource::SeveralInstalls(servers) => {
-            let names: Vec<&str> = servers.iter().map(|s| s.name()).collect();
+            let names: Vec<&str> = servers.iter().map(|s| s.name).collect();
             format!(
                 "installs found for {}; choose another with --server",
                 names.join(", ")
@@ -351,7 +351,7 @@ pub fn status(target: &Target) -> String {
     };
     format!(
         "Server:    {} ({})\nLocation:  {}{note}\nInstalled: {installed}",
-        target.server.name(),
+        target.server.name,
         server_source(&target.source),
         target.folder.dir.display()
     )
@@ -406,12 +406,12 @@ fn damage_text(damage: Damage) -> String {
 }
 
 /// `tag` is the game tag in the folder's metadata; one lancet doesn't know is named as it is.
-fn wrong_server(dir: &Path, tag: &str, server: Server, source: &ServerSource) -> String {
-    let found = Server::from_tag(tag).map_or(tag, |s| s.name());
+fn wrong_server(dir: &Path, tag: &str, server: &Server, source: &ServerSource) -> String {
+    let found = Server::from_tag(tag).map_or(tag, |s| s.name);
     format!(
         "{} holds another server's install ({found}), but the server is {} ({})",
         dir.display(),
-        server.name(),
+        server.name,
         server_source(source)
     )
 }

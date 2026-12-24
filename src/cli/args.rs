@@ -21,10 +21,10 @@ pub struct Args {
         long,
         global = true,
         ignore_case = true,
-        value_parser = PossibleValuesParser::new(Server::ALL.map(Server::name))
+        value_parser = PossibleValuesParser::new(Server::ALL.map(|server| server.name))
             .map(|code| Server::from_code(&code).expect("a listed code")),
     )]
-    pub server: Option<Server>,
+    pub server: Option<&'static Server>,
     /// The install folder itself [default: an install found in the current folder or in its
     /// Arknights_EN, _JP or _KR folder, else a new Arknights_<server> folder there]
     #[arg(long, global = true)]

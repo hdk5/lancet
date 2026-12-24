@@ -20,7 +20,7 @@ pub enum Event<'a> {
     },
     /// Several complete installs of `server` were found; the first one is used.
     SeveralInstalls {
-        server: Server,
+        server: &'a Server,
         dirs: &'a [PathBuf],
     },
 
@@ -54,27 +54,27 @@ pub enum Event<'a> {
     /// The server couldn't be asked for the latest version; the install is started as it is.
     NoUpdateCheck(&'a Error),
     UpToDate {
-        server: Server,
+        server: &'a Server,
         version: &'a str,
     },
     /// An install that's up to date has damage, which is repaired.
     Repairing(Damage),
     Updating {
-        server: Server,
+        server: &'a Server,
         from: &'a str,
         to: &'a str,
     },
     /// An interrupted new install is finished, or a damaged install repaired.
     Resuming {
-        server: Server,
+        server: &'a Server,
     },
     Installing {
-        server: Server,
+        server: &'a Server,
         version: &'a str,
     },
     /// All `files` files are checked, and with `from`, an outdated version, updated to `to`.
     Verifying {
-        server: Server,
+        server: &'a Server,
         from: Option<&'a str>,
         to: &'a str,
         files: usize,

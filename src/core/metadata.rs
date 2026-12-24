@@ -57,7 +57,7 @@ struct Config {
 /// `manifest.json`: version info plus the server's file list as received, duplicates included.
 pub fn write_manifest(
     dir: &Path,
-    server: Server,
+    server: &Server,
     game: &GameConfig,
     files: &[FileEntry],
 ) -> Result<(), FileError> {
@@ -75,7 +75,7 @@ pub fn write_manifest(
         })
         .collect();
     let mut manifest = Manifest {
-        name: server.tag(),
+        name: server.tag,
         version: &game.game_latest_version,
         basis: &game.game_latest_file_path,
         vc: String::new(),
@@ -86,9 +86,9 @@ pub fn write_manifest(
 }
 
 /// `game-launcher-config.json`: what to start and which version is installed.
-pub fn write_config(dir: &Path, server: Server, game: &GameConfig) -> Result<(), FileError> {
+pub fn write_config(dir: &Path, server: &Server, game: &GameConfig) -> Result<(), FileError> {
     let mut config = Config {
-        tag: server.tag().into(),
+        tag: server.tag.into(),
         name: game.game_start_exe_name.clone(),
         params: game.game_start_params.clone(),
         version: game.game_latest_version.clone(),
@@ -110,10 +110,10 @@ pub enum State {
 }
 
 /// The state of the install of `server` in `dir`, if there's one.
-pub fn state(dir: &Path, server: Server) -> Option<State> {
+pub fn state(dir: &Path, server: &Server) -> Option<State> {
     if let Some(installed) = installed(dir, server) {
         Some(State::Complete(installed))
-    } else if tags_named(dir).iter().any(|tag| tag == server.tag()) {
+    } else if tags_named(dir).iter().any(|tag| tag == server.tag) {
         Some(State::Incomplete)
     } else {
         None
@@ -183,13 +183,13 @@ impl From<&GameConfig> for Installed {
 
 /// The install in `dir`, if it holds a complete install of `server`: a
 /// `game-launcher-config.json` with its tag and a valid `vc`.
-fn installed(dir: &Path, server: Server) -> Option<Installed> {
+fn installed(dir: &Path, server: &Server) -> Option<Installed> {
     let object = read_object(&dir.join(CONFIG_FILE))?;
     if !vc_ok(&object, &[]) {
         return None;
     }
     let config: Config = serde_json::from_value(Value::Object(object)).ok()?;
-    (config.tag == server.tag()).then_some(Installed {
+    (config.tag == server.tag).then_some(Installed {
         version: config.version,
         exe: config.name,
         params: config.params,

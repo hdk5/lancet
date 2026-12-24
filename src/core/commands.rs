@@ -38,7 +38,7 @@ pub enum Command {
 /// The global options.
 #[derive(Default)]
 pub struct Options {
-    pub server: Option<Server>,
+    pub server: Option<&'static Server>,
     pub path: Option<PathBuf>,
     /// How to start the game, like Steam's launch options.
     pub commandline: Option<String>,
@@ -48,7 +48,7 @@ pub struct Options {
 
 /// The install to work on, or where a new one goes.
 pub struct Target {
-    pub server: Server,
+    pub server: &'static Server,
     /// Why the server was chosen.
     pub source: ServerSource,
     pub folder: Folder,

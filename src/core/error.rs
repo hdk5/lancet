@@ -34,17 +34,23 @@ pub enum Error {
         error: FileListError,
     },
     /// The command needs an install, and there's none in `dir`.
-    NotInstalled { server: Server, dir: PathBuf },
+    NotInstalled {
+        server: &'static Server,
+        dir: PathBuf,
+    },
     /// The metadata in `dir` names the game tag `tag`, not that of `server`.
     WrongServer {
         dir: PathBuf,
         tag: String,
-        server: Server,
+        server: &'static Server,
         server_source: ServerSource,
         folder_source: FolderSource,
     },
     /// `dir` holds other files and no install, so nothing is installed there.
-    FolderInUse { server: Server, dir: PathBuf },
+    FolderInUse {
+        server: &'static Server,
+        dir: PathBuf,
+    },
     /// Another lancet works on the install in `dir`.
     Locked { dir: PathBuf },
     /// The download, with a margin to spare, doesn't fit in the free space. All in bytes.

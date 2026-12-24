@@ -22,7 +22,7 @@ pub enum ServerSource {
     /// Its install was found, and no other server's.
     Install,
     /// Installs of these servers were found, its own among them.
-    SeveralInstalls(Vec<Server>),
+    SeveralInstalls(Vec<&'static Server>),
     /// It's the one for this locale of the user's.
     Locale(String),
     /// Nothing says which one.
@@ -33,15 +33,15 @@ pub enum ServerSource {
 /// state, else the one for the user's `locale`. If several servers have an install,
 /// prefer the one for the locale, else EN, then JP. Returns the server and why it was chosen.
 pub fn choose_server(
-    given: Option<Server>,
+    given: Option<&'static Server>,
     path: Option<&Path>,
     cwd: &Path,
     locale: Option<&str>,
-) -> (Server, ServerSource) {
+) -> (&'static Server, ServerSource) {
     if let Some(server) = given {
         return (server, ServerSource::Given);
     }
-    let found: Vec<Server> = Server::ALL
+    let found: Vec<&'static Server> = Server::ALL
         .into_iter()
         .filter(|&server| !find_installs(path, cwd, server).is_empty())
         .collect();
@@ -107,15 +107,15 @@ impl Install {
 
 /// Where an install of `server` may be: only `path` if given, else the
 /// current directory `cwd` and its `Arknights_XX`. Nothing else is searched.
-fn candidates(path: Option<&Path>, cwd: &Path, server: Server) -> Vec<PathBuf> {
+fn candidates(path: Option<&Path>, cwd: &Path, server: &Server) -> Vec<PathBuf> {
     match path {
         Some(path) => vec![cwd.join(path)],
-        None => vec![cwd.to_path_buf(), cwd.join(server.tag())],
+        None => vec![cwd.to_path_buf(), cwd.join(server.tag)],
     }
 }
 
 /// Every install of `server` among the candidates, in candidate order.
-pub fn find_installs(path: Option<&Path>, cwd: &Path, server: Server) -> Vec<Install> {
+pub fn find_installs(path: Option<&Path>, cwd: &Path, server: &Server) -> Vec<Install> {
     candidates(path, cwd, server)
         .into_iter()
         .filter_map(|dir| {
@@ -132,7 +132,7 @@ pub fn find_installs(path: Option<&Path>, cwd: &Path, server: Server) -> Vec<Ins
 pub fn install_folder(
     path: Option<&Path>,
     cwd: &Path,
-    server: Server,
+    server: &Server,
     report: &dyn Report,
 ) -> Folder {
     let installs = find_installs(path, cwd, server);
@@ -156,7 +156,7 @@ pub fn install_folder(
     let (dir, state) = match (install, path) {
         (Some(install), _) => (install.dir, Some(install.state)),
         (None, Some(path)) => (cwd.join(path), None),
-        (None, None) => (cwd.join(server.tag()), None),
+        (None, None) => (cwd.join(server.tag), None),
     };
     Folder { dir, source, state }
 }
@@ -165,10 +165,14 @@ pub fn install_folder(
 /// `server_source`: none of its metadata may name another server, and a folder without an
 /// install must be empty apart from the ignored files and lancet's own executable, so lancet can
 /// install next to itself.
-pub fn check_folder(folder: &Folder, server: Server, server_source: &ServerSource) -> Result<()> {
+pub fn check_folder(
+    folder: &Folder,
+    server: &'static Server,
+    server_source: &ServerSource,
+) -> Result<()> {
     let dir = &folder.dir;
     let tags = metadata::tags_named(dir);
-    if let Some(tag) = tags.into_iter().find(|t| t != server.tag()) {
+    if let Some(tag) = tags.into_iter().find(|t| t != server.tag) {
         return Err(Error::WrongServer {
             dir: dir.clone(),
             tag,
