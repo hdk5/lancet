@@ -112,15 +112,23 @@ Without `%command%`, the words go after the game's own arguments:
 lancet --commandline "-popupwindow"
 ```
 
-As in Steam, `%command%` is replaced as text, wherever it is, with the game's path and arguments, each in double quotes. So it also works inside a word or a quoted argument, for wrappers that take a whole command as one argument:
+As in Steam, `%command%` is replaced as text, wherever it is. It becomes the game's path and arguments, each in double quotes. So it also works inside a word or a quoted argument, for wrappers that take a whole command as one argument:
 
 ```
 lancet --commandline "sh -c 'gamemoderun %command%'"
 ```
 
-Because the quotes are added for you, don't put `%command%` in double quotes yourself: as in Steam, the quotes would double up and a path with spaces would split.
+Because the quotes are added for you, don't put `%command%` in double quotes yourself: the quotes would double up and a path with spaces would split.
 
-Then the line is split into words at spaces, and quotes keep spaces inside one. There's no shell: `$VAR` isn't expanded and `VAR=value` doesn't set anything, so use `env` to set variables. Backslashes are plain characters, so Windows paths need no escaping.
+Then the line is split into words at spaces, and quotes keep spaces inside one. Backslashes are plain characters, so Windows paths need no escaping.
+
+There's no shell, on Linux either, where Steam does use one. So launch options written for Steam on Linux may need a change:
+
+- **Variables:** `VAR=value` in front doesn't set anything, so put `env` before it: `env VAR=value wrapper %command%`.
+- **`%command%` inside double quotes**, as in `bash -c "wrapper %command%"`: use single quotes instead, `bash -c 'wrapper %command%'`. Steam on Linux puts the game's path in single quotes, lancet in double ones.
+- **Anything else a shell does**, such as `$VAR`, `;`, `&&` or a `#` comment: start a shell yourself, with the line in single quotes: `sh -c 'first-command; wrapper %command%'`.
+
+The wrapper runs in the game's folder. Give its full path, or just its name if it's in `PATH`: a relative path starts from the folder lancet was started in on Windows, but from the game's folder on Linux.
 
 In a `.bat` file, double the percent signs, as in `--commandline "wrapper %%command%%"`. Windows takes `%command%` there for a variable of its own and removes it, so lancet would start the game without the wrapper.
 
