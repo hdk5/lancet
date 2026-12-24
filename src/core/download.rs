@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use ureq::Error::RequireHttpsOnly;
 use ureq::http::header::{CONTENT_RANGE, RANGE};
 use ureq::http::{Response, StatusCode};
 
@@ -130,7 +131,7 @@ struct Downloader<'a> {
     /// The install folder.
     dir: &'a Path,
     report: &'a dyn Report,
-    /// Set after a disk error, to stop every download.
+    /// Set after an error that retrying doesn't help with, to stop every download.
     stop: AtomicBool,
     /// How many files were downloaded, leaving out those found in place.
     downloaded: AtomicUsize,
@@ -184,14 +185,16 @@ impl<'a> Downloader<'a> {
     }
 
     /// Downloads `files` on `PARALLEL` threads. Returns the files that failed, with their errors.
-    /// A disk error stops all of them at once and is returned instead.
-    fn parallel<'f>(
-        &self,
-        files: &[&'f GameFile],
-    ) -> Result<Vec<(&'f GameFile, DownloadError)>, FileError> {
+    /// An error that retrying doesn't help with stops all of them at once and is returned instead:
+    /// a disk error, or an address that isn't HTTPS, from the API or a redirect.
+    fn parallel<'f>(&self, files: &[&'f GameFile]) -> Result<Vec<(&'f GameFile, DownloadError)>> {
         let next = AtomicUsize::new(0);
         let failed = Mutex::new(Vec::new());
         let fatal = Mutex::new(None);
+        let stop = |e: Error| {
+            self.stop.store(true, Ordering::Relaxed);
+            fatal.lock().unwrap().get_or_insert(e);
+        };
         thread::scope(|scope| {
             for _ in 0..PARALLEL.min(files.len()) {
                 scope.spawn(|| {
@@ -201,9 +204,9 @@ impl<'a> Downloader<'a> {
                         }
                         match self.download(file) {
                             Ok(()) => self.report.progress(Progress::FileDone),
-                            Err(DownloadError::Disk(e)) => {
-                                self.stop.store(true, Ordering::Relaxed);
-                                fatal.lock().unwrap().get_or_insert(e);
+                            Err(DownloadError::Disk(e)) => stop(e.into()),
+                            Err(DownloadError::Request(e @ RequireHttpsOnly(_))) => {
+                                stop(Error::Request(e.into()));
                             }
                             Err(e) => failed.lock().unwrap().push((file, e)),
                         }
@@ -218,7 +221,8 @@ impl<'a> Downloader<'a> {
     }
 
     /// Downloads one file unless it's in place, retrying across the CDNs until its size and
-    /// checksum are right. Gives up at once on a disk error, or when another download had one.
+    /// checksum are right. Gives up at once on an error that stops everything, or when another
+    /// download had one.
     fn download(&self, file: &GameFile) -> Result<(), DownloadError> {
         let target = disk_path(self.dir, &file.path);
         if already_in_place(&target, file) {
@@ -252,7 +256,9 @@ impl<'a> Downloader<'a> {
                     self.downloaded.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
-                Err(e @ DownloadError::Disk(_)) => return Err(e),
+                Err(e @ (DownloadError::Disk(_) | DownloadError::Request(RequireHttpsOnly(_)))) => {
+                    return Err(e);
+                }
                 Err(e) if self.stopped() => return Err(e),
                 Err(e) => {
                     self.report.event(Event::DownloadFailed {
@@ -493,7 +499,7 @@ fn hash_file(path: &Path) -> io::Result<crc64fast::Digest> {
 mod tests {
     use super::*;
 
-    use crate::core::api::{Manifest, test_client};
+    use crate::core::api::{Manifest, RequestError, test_client};
     use crate::core::commit::replace_files;
     use crate::core::test_util::{Recorder, crc, serve, serve_names, test_target};
 
@@ -825,6 +831,28 @@ mod tests {
             download_all(&test_client(), &nowhere, &all, &dir, &Recorder::default()).unwrap_err();
         assert!(matches!(err, Error::File(_)), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cdn_without_https_stops_everything() {
+        let dir = test_target("plain-http").parent().unwrap().to_path_buf();
+        let client = ureq::Agent::config_builder().https_only(true).build();
+        let file = GameFile {
+            path: "x".into(),
+            hash: 0,
+            size: 1,
+        };
+        let release = release_from("http://127.0.0.1:1");
+        let started = std::time::Instant::now();
+        let report = Recorder::default();
+        let err = download_all(&client.into(), &release, &[&file], &dir, &report).unwrap_err();
+        assert!(
+            matches!(&err, Error::Request(RequestError::Http(RequireHttpsOnly(url)))
+                if url == "http://127.0.0.1:1/src/x"),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1), "no retries");
         fs::remove_dir_all(&dir).unwrap();
     }
 

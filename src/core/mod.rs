@@ -23,7 +23,7 @@ mod server;
 #[cfg(test)]
 mod test_util;
 
-pub use api::{Address, FeedError, ReplyProblem, RequestError};
+pub use api::{FeedError, ReplyProblem, RequestError};
 pub use commands::{Command, Options, Target, find_target, run};
 pub use download::DownloadError;
 pub use error::{Error, FileAction, FileError, FileList};

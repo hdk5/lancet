@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use crate::core::api::{Address, RequestError};
+use crate::core::api::RequestError;
 use crate::core::download::FailedDownload;
 use crate::core::launch::CommandlineError;
 use crate::core::location::{FolderSource, ServerSource};
@@ -24,8 +24,6 @@ pub enum Error {
     File(FileError),
     /// A request to the server failed.
     Request(RequestError),
-    /// The server gave an address that isn't HTTPS.
-    NotHttps { address: Address, url: String },
     /// The server doesn't know this version.
     NoFileList { version: String },
     /// A list of the game's files is invalid.

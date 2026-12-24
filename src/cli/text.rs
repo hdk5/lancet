@@ -10,9 +10,9 @@ use std::path::{MAIN_SEPARATOR_STR, Path};
 use indicatif::BinaryBytes;
 
 use crate::core::{
-    Address, CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event,
-    FeedError, FileAction, FileError, FileList, FileListError, MANIFEST_FILE, PathProblem,
-    ReplyProblem, RequestError, Server, ServerSource, State, Target, quote_word,
+    CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FeedError,
+    FileAction, FileError, FileList, FileListError, MANIFEST_FILE, PathProblem, ReplyProblem,
+    RequestError, Server, ServerSource, State, Target, quote_word,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -216,16 +216,6 @@ pub fn error(e: &Error) -> String {
         Error::CurrentDir(e) => format!("can't read the current directory: {}", with_sources(e)),
         Error::File(e) => file_error(e),
         Error::Request(e) => request_error(e),
-        Error::NotHttps { address, url } => {
-            let what = match address {
-                Address::Cdn => "CDN",
-                Address::BackupCdn => "backup CDN",
-                Address::FileList => "file list",
-            };
-            format!(
-                "the server gave an address that isn't HTTPS: {url} ({what}); lancet only downloads over HTTPS"
-            )
-        }
         Error::NoFileList { version } => format!("the server has no file list for {version}"),
         Error::FileList { list, error } => {
             let error = file_list_error(error);
@@ -435,6 +425,11 @@ fn file_error(e: &FileError) -> String {
 
 fn request_error(e: &RequestError) -> String {
     let (url, status, problem) = match e {
+        RequestError::Http(ureq::Error::RequireHttpsOnly(url)) => {
+            return format!(
+                "the server gave an address that isn't HTTPS: {url}; lancet only downloads over HTTPS"
+            );
+        }
         RequestError::Http(e) => return with_sources(e),
         RequestError::Reply {
             url,
@@ -744,13 +739,10 @@ mod tests {
 
     #[test]
     fn addresses_without_https() {
-        let e = Error::NotHttps {
-            address: Address::BackupCdn,
-            url: "http://c".into(),
-        };
+        let e = ureq::Error::RequireHttpsOnly("http://c/f".into());
         assert_eq!(
-            error(&e),
-            "the server gave an address that isn't HTTPS: http://c (backup CDN); \
+            error(&Error::Request(e.into())),
+            "the server gave an address that isn't HTTPS: http://c/f; \
              lancet only downloads over HTTPS"
         );
     }

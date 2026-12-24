@@ -85,14 +85,6 @@ pub enum FeedError {
     NoVersion,
 }
 
-/// What an address the API gave is for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Address {
-    Cdn,
-    BackupCdn,
-    FileList,
-}
-
 #[derive(Deserialize)]
 pub struct GameConfig {
     pub game_latest_version: String,
@@ -189,8 +181,6 @@ impl<'a> Api<'a> {
     /// What's needed to download the version in `game`.
     pub fn release(&self, game: &GameConfig) -> Result<Release> {
         let cdn: Cdn = self.get("/api/launcher/advanced/game/download/cdn", &[])?;
-        require_https(Address::Cdn, &cdn.primary_cdn)?;
-        require_https(Address::BackupCdn, &cdn.back_up_cdn)?;
         let manifest = self.file_list(&game.game_latest_version, &game.game_latest_file_path)?;
         Ok(Release { cdn, manifest })
     }
@@ -207,7 +197,6 @@ impl<'a> Api<'a> {
                 version: version.into(),
             });
         }
-        require_https(Address::FileList, &manifest_url.url)?;
         let manifest = with_retries(self.report, || {
             let mut response = self.client.get(&manifest_url.url).call()?;
             Ok(response.body_mut().read_json()?)
@@ -316,27 +305,13 @@ fn may_pass(e: &RequestError) -> bool {
     }
 }
 
-/// Stops unless `url`, the one the API gave for `address`, is HTTPS. Files are checked only
-/// with CRC-64, which can be forged on purpose, so they're only as safe as the connection.
-fn require_https(address: Address, url: &str) -> Result<()> {
-    if !url
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-    {
-        return Err(Error::NotHttps {
-            address,
-            url: url.into(),
-        });
-    }
-    Ok(())
-}
-
 /// The HTTP client for the API and the CDNs: with `https_only`, HTTPS only, redirects included,
-/// since files are only checked with CRC-64 (see [`require_https`]). No limit on a whole request,
-/// since large files take minutes, but 15 seconds to connect, and an attempt fails when no
-/// data arrives for 30 seconds. TLS is rustls everywhere; the system checks certificates (the
-/// certificate store on Windows, the CA certificates on Linux), so trusted proxies keep working.
-/// Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+/// since files are only checked with CRC-64: it can be forged on purpose, so they're only as safe
+/// as the connection. No limit on a whole request, since large files take minutes, but 15 seconds
+/// to connect, and an attempt fails when no data arrives for 30 seconds. TLS is rustls everywhere;
+/// the system checks certificates (the certificate store on Windows, the CA certificates on Linux),
+/// so trusted proxies keep working. Proxies come from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and
+/// `NO_PROXY`.
 fn agent(https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(https_only)
@@ -490,16 +465,7 @@ mod tests {
 
     #[test]
     fn https_only() {
-        require_https(Address::Cdn, "https://cdn.example").unwrap();
-        require_https(Address::Cdn, "HTTPS://cdn.example/x").unwrap();
-        for bad in ["http://cdn.example", "cdn.example", "", "ftp://cdn.example"] {
-            let err = require_https(Address::Cdn, bad).unwrap_err();
-            assert!(
-                matches!(&err, Error::NotHttps { address: Address::Cdn, url } if url == bad),
-                "{err:?}"
-            );
-        }
-        // The client itself refuses plain HTTP, redirects included, before connecting.
+        // Refused before connecting.
         let err = agent(true).get("http://127.0.0.1:1/").call().unwrap_err();
         assert!(matches!(err, ureq::Error::RequireHttpsOnly(_)), "{err}");
     }
