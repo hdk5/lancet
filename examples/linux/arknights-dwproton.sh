@@ -32,4 +32,4 @@ if [ -z "$proton" ]; then
     fi
 fi
 
-cd "$(dirname "$0")" && exec ./lancet --commandline "env WINEPREFIX=$HOME/.arknights GAMEID=0 PROTONPATH=\"$proton\" umu-run %command%" "$@"
+cd "$(dirname "$0")" && exec ./lancet --commandline "env WINEPREFIX=\"$HOME/.arknights\" GAMEID=0 PROTONPATH=\"$proton\" umu-run %command%" "$@"
