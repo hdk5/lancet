@@ -3,8 +3,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,9 @@ const USE_BACKUP: [bool; 10] = [
 
 /// Files downloaded at the same time, like the official launcher.
 const PARALLEL: usize = 10;
+
+/// Files checked at the same time, besides the downloads.
+const CHECKERS: usize = 4;
 
 /// After a pass over all files, how many more passes to make over the ones that failed.
 const EXTRA_ROUNDS: usize = 3;
@@ -170,9 +173,12 @@ impl<'a> Downloader<'a> {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Downloads all files, then retries the ones that failed for up to `EXTRA_ROUNDS` more passes.
+    /// Checks the files that may be complete, and downloads the others and those that turn out to
+    /// be damaged. Then retries the ones that failed for up to `EXTRA_ROUNDS` more passes.
     fn rounds(&self, files: &[&GameFile]) -> Result<()> {
-        let mut failed = self.parallel(files)?;
+        let (check, download): (Vec<&GameFile>, Vec<_>) =
+            files.iter().partition(|file| self.may_be_complete(file));
+        let mut failed = self.parallel(&check, &download)?;
         for round in 1..=EXTRA_ROUNDS {
             if failed.is_empty() {
                 break;
@@ -183,7 +189,7 @@ impl<'a> Downloader<'a> {
                 rounds: EXTRA_ROUNDS,
             });
             let pending: Vec<&GameFile> = failed.into_iter().map(|(f, _)| f).collect();
-            failed = self.parallel(&pending)?;
+            failed = self.parallel(&[], &pending)?;
         }
         if failed.is_empty() {
             return Ok(());
@@ -195,11 +201,24 @@ impl<'a> Downloader<'a> {
         Err(Error::Downloads(failed.collect()))
     }
 
-    /// Downloads `files` on `PARALLEL` threads. Returns the files that failed, with their errors.
+    /// Downloads the files in `download` on `PARALLEL` threads, while `CHECKERS` others check those
+    /// in `check`, so that neither holds up the other. A file that fails its check is downloaded
+    /// too. Returns the files that failed to download, with their errors.
     /// An error that retrying doesn't help with stops all of them at once and is returned instead:
     /// a disk error, or an address that isn't HTTPS, from the API or a redirect.
-    fn parallel<'f>(&self, files: &[&'f GameFile]) -> Result<Vec<(&'f GameFile, DownloadError)>> {
-        let next = AtomicUsize::new(0);
+    fn parallel<'f>(
+        &self,
+        check: &[&'f GameFile],
+        download: &[&'f GameFile],
+    ) -> Result<Vec<(&'f GameFile, DownloadError)>> {
+        let checkers = CHECKERS.min(check.len());
+        let downloaders = PARALLEL.min(check.len() + download.len());
+        let next = &AtomicUsize::new(0);
+        let (sender, queue) = mpsc::channel();
+        for &file in download {
+            sender.send(file).unwrap();
+        }
+        let queue = Mutex::new(queue);
         let failed = Mutex::new(Vec::new());
         let fatal = Mutex::new(None);
         let stop = |e: Error| {
@@ -207,9 +226,26 @@ impl<'a> Downloader<'a> {
             fatal.lock().unwrap().get_or_insert(e);
         };
         thread::scope(|scope| {
-            for _ in 0..PARALLEL.min(files.len()) {
+            // Each checker has a sender, and none is left over: the queue ends with the last one.
+            for sender in vec![sender; checkers] {
+                scope.spawn(move || {
+                    while let Some(&file) = check.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if self.stopped() {
+                            break;
+                        }
+                        match self.check(file) {
+                            Ok(true) => self.report.progress(Progress::FileDone),
+                            Ok(false) => sender.send(file).unwrap(),
+                            Err(e) => stop(e.into()),
+                        }
+                    }
+                });
+            }
+            for _ in 0..downloaders {
                 scope.spawn(|| {
-                    while let Some(&file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // With the queue empty, waits until a file is added or the queue ends.
+                    let next = || queue.lock().unwrap().recv();
+                    while let Ok(file) = next() {
                         if self.stopped() {
                             break;
                         }
@@ -231,19 +267,42 @@ impl<'a> Downloader<'a> {
         }
     }
 
-    /// Downloads one file unless it's in place, retrying across the CDNs until its size and
-    /// checksum are right. Gives up at once on an error that stops everything, or when another
-    /// download had one.
-    fn download(&self, file: &GameFile) -> Result<(), DownloadError> {
+    /// Whether the file, or its `.tmp`, has the right size, so that only its checksum can tell
+    /// whether it needs to be downloaded. An empty `.tmp` isn't worth a check.
+    fn may_be_complete(&self, file: &GameFile) -> bool {
         let target = disk_path(self.dir, &file.path);
+        has_size(&target, file.size) || file.size > 0 && has_size(&tmp_path(&target), file.size)
+    }
+
+    /// Whether the file is in place, or an earlier run downloaded all of it to its `.tmp`. A `.tmp`
+    /// of the right size but with the wrong checksum is deleted.
+    fn check(&self, file: &GameFile) -> Result<bool, FileError> {
+        let target = disk_path(self.dir, &file.path);
+        let tmp = tmp_path(&target);
         if already_in_place(&target, file) {
             self.report
                 .event(Event::AlreadyInPlace { path: &file.path });
             // A leftover .tmp would replace the good file at the end.
-            remove_file(&tmp_path(&target))?;
-            self.report.progress(Progress::Bytes(file.size));
-            return Ok(());
+            remove_file(&tmp)?;
+        } else if has_size(&tmp, file.size) {
+            let digest =
+                with_retries(|| hash_file(&tmp)).map_err(file_error(FileAction::Read, &tmp))?;
+            if digest.sum64() != file.hash {
+                remove_file(&tmp)?;
+                return Ok(false);
+            }
+            self.downloaded.fetch_add(1, Ordering::Relaxed);
+        } else {
+            return Ok(false);
         }
+        self.report.progress(Progress::Bytes(file.size));
+        Ok(true)
+    }
+
+    /// Downloads one file, retrying across the CDNs until its size and checksum are right. Gives up
+    /// at once on an error that stops everything, or when another download had one.
+    fn download(&self, file: &GameFile) -> Result<(), DownloadError> {
+        let target = disk_path(self.dir, &file.path);
         let mut last_error = None;
         for (attempt, &use_backup) in USE_BACKUP.iter().enumerate() {
             if attempt > 0 {
@@ -488,10 +547,11 @@ impl Drop for Partial<'_> {
 /// The skip rule: whether `target` already exists with the right size and
 /// checksum, e.g. because an earlier run was interrupted while replacing files.
 fn already_in_place(target: &Path, file: &GameFile) -> bool {
-    if !fs::metadata(target).is_ok_and(|m| m.is_file() && m.len() == file.size) {
-        return false;
-    }
-    hash_file(target).is_ok_and(|digest| digest.sum64() == file.hash)
+    has_size(target, file.size) && hash_file(target).is_ok_and(|digest| digest.sum64() == file.hash)
+}
+
+fn has_size(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
 fn hash_file(path: &Path) -> io::Result<crc64fast::Digest> {
@@ -511,9 +571,13 @@ fn hash_file(path: &Path) -> io::Result<crc64fast::Digest> {
 mod tests {
     use super::*;
 
+    use std::sync::Arc;
+
     use crate::core::api::{Manifest, RequestError, test_client};
     use crate::core::commit::replace_files;
-    use crate::core::test_util::{Recorder, crc, serve, serve_names, test_target};
+    use crate::core::test_util::{
+        Recorder, crc, eventually, serve, serve_names, serve_with, test_target,
+    };
 
     /// A release whose files are all on `host`, in `/src`.
     fn release_from(host: &str) -> Release {
@@ -555,6 +619,86 @@ mod tests {
             ..file
         };
         assert!(!already_in_place(&dir.join("x.dll"), &other));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `count` files named `<name><number>`, whose content is their name, as `serve_names` sends it.
+    fn named_files(name: &str, count: usize) -> Vec<GameFile> {
+        let file = |i| {
+            let path = format!("{name}{i}");
+            GameFile {
+                hash: crc(path.as_bytes()),
+                size: path.len() as u64,
+                path,
+            }
+        };
+        (0..count).map(file).collect()
+    }
+
+    #[test]
+    fn checks_go_on_while_downloads_stall() {
+        let dir = test_target("stall").parent().unwrap().to_path_buf();
+        // The server answers only once the gate is open.
+        let gate = Arc::new(Mutex::new(()));
+        let closed = gate.lock().unwrap();
+        let release = release_from(&serve_with({
+            let gate = gate.clone();
+            move |_, path| {
+                drop(gate.lock().unwrap());
+                path.rsplit('/').next().unwrap().into()
+            }
+        }));
+        let missing = named_files("missing", 2 * PARALLEL);
+        let good = named_files("good", 2 * CHECKERS);
+        let damaged = named_files("damaged", 2);
+        for file in &good {
+            fs::write(dir.join(&file.path), &file.path).unwrap();
+        }
+        for file in &damaged {
+            fs::write(dir.join(&file.path), "DAMAGED!").unwrap();
+        }
+        // The missing files come first, and are more than can be downloaded at once.
+        let files: Vec<&GameFile> = missing.iter().chain(&damaged).chain(&good).collect();
+        let report = Recorder::default();
+        let good_bytes: u64 = good.iter().map(|f| f.size).sum();
+        let downloaded = thread::scope(|scope| {
+            let download =
+                scope.spawn(|| download_all(&test_client(), &release, &files, &dir, &report));
+            let checked = eventually(|| report.bytes() == good_bytes);
+            drop(closed);
+            assert!(checked, "bytes checked: {}", report.bytes());
+            download.join().unwrap().unwrap()
+        });
+        assert_eq!(downloaded, missing.len() + damaged.len());
+        replace_files(&dir, &files).unwrap();
+        for file in files {
+            let content = fs::read_to_string(dir.join(&file.path)).unwrap();
+            assert_eq!(content, file.path);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_complete_tmp_is_checked_without_a_request() {
+        let dir = test_target("complete-tmp").parent().unwrap().to_path_buf();
+        let files = named_files("file", 1);
+        let files: Vec<&GameFile> = files.iter().collect();
+        let tmp = tmp_path(&dir.join("file0"));
+        let download = |host: &str| {
+            let report = Recorder::default();
+            let release = release_from(host);
+            let downloaded = download_all(&test_client(), &release, &files, &dir, &report).unwrap();
+            assert_eq!(downloaded, 1);
+            assert_eq!(report.bytes(), 5);
+            assert_eq!(fs::read(&tmp).unwrap(), b"file0");
+            report.received()
+        };
+        fs::write(&tmp, "file0").unwrap();
+        // Nothing listens on port 1: a download attempt would fail.
+        assert_eq!(download("http://127.0.0.1:1"), 0);
+        // One with the wrong content is downloaded again.
+        fs::write(&tmp, "wrong").unwrap();
+        assert_eq!(download(&serve_names()), 5);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -828,7 +972,7 @@ mod tests {
         let dir = test_target("disk-error").parent().unwrap().to_path_buf();
         // No system allows a zero character in a name, so the files can't be written. Retrying
         // wouldn't help, so there's no retry (that would take a minute). The files are empty, so
-        // nothing is requested either.
+        // nothing is requested either. The other files are being checked meanwhile.
         let nowhere = release_from("http://127.0.0.1:1");
         let files: Vec<GameFile> = (0..3)
             .map(|i| GameFile {
@@ -837,7 +981,11 @@ mod tests {
                 size: 0,
             })
             .collect();
-        let all: Vec<&GameFile> = files.iter().collect();
+        let good = named_files("good", 100);
+        for file in &good {
+            fs::write(dir.join(&file.path), &file.path).unwrap();
+        }
+        let all: Vec<&GameFile> = good.iter().chain(&files).collect();
         let started = std::time::Instant::now();
         let err =
             download_all(&test_client(), &nowhere, &all, &dir, &Recorder::default()).unwrap_err();

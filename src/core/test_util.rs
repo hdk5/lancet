@@ -242,7 +242,7 @@ pub fn serve_game(versions: &'static [(&str, &[&str])]) -> String {
 
 /// Serves any number of HTTP requests on a local port with what `answer` gives for the base URL
 /// and the requested path. Returns the base URL.
-fn serve_with(answer: impl Fn(&str, &str) -> String + Clone + Send + 'static) -> String {
+pub fn serve_with(answer: impl Fn(&str, &str) -> String + Clone + Send + 'static) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let base = url.clone();
