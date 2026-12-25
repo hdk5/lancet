@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 # The latest stable Rust: lancet keeps up with it rather than supporting older ones.
 rust-version = "1.100"
+license = "MIT"
 
 [dependencies]
 base64 = "0.23.1"
