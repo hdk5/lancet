@@ -15,7 +15,7 @@ use ureq::http::{Response, StatusCode};
 use crate::core::api::{Cdn, Release};
 use crate::core::error::{Error, FileAction, FileError, Result, file_error};
 use crate::core::files::{remove_file, tmp_path, with_retries};
-use crate::core::plan::{GameFile, disk_path};
+use crate::core::plan::{GameFile, disk_path, download_size};
 use crate::core::report::{Event, Progress, Report};
 
 /// For each download attempt, whether to use the backup CDN: 4 tries on the primary,
@@ -116,11 +116,17 @@ pub fn download_all(
     }
     let downloader = Downloader::new(client, release, dir, report);
     let started = Instant::now();
+    let (check, download): (Vec<&GameFile>, Vec<_>) = files
+        .iter()
+        .partition(|file| downloader.may_be_complete(file));
+    let size = |files: &[&GameFile]| files.iter().map(|f| f.size).sum();
     report.progress(Progress::Started {
         files: files.len(),
-        bytes: files.iter().map(|f| f.size).sum(),
+        bytes: size(files),
+        to_check: size(&check),
+        to_download: download_size(dir, &download),
     });
-    let result = downloader.rounds(files);
+    let result = downloader.rounds(&check, &download);
     report.progress(Progress::Finished);
     result?;
     let bytes = downloader.received.into_inner();
@@ -173,12 +179,10 @@ impl<'a> Downloader<'a> {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Checks the files that may be complete, and downloads the others and those that turn out to
-    /// be damaged. Then retries the ones that failed for up to `EXTRA_ROUNDS` more passes.
-    fn rounds(&self, files: &[&GameFile]) -> Result<()> {
-        let (check, download): (Vec<&GameFile>, Vec<_>) =
-            files.iter().partition(|file| self.may_be_complete(file));
-        let mut failed = self.parallel(&check, &download)?;
+    /// Checks the files in `check`, and downloads those in `download` and those that turn out to be
+    /// damaged. Then retries the ones that failed for up to `EXTRA_ROUNDS` more passes.
+    fn rounds(&self, check: &[&GameFile], download: &[&GameFile]) -> Result<()> {
+        let mut failed = self.parallel(check, download)?;
         for round in 1..=EXTRA_ROUNDS {
             if failed.is_empty() {
                 break;
@@ -235,9 +239,14 @@ impl<'a> Downloader<'a> {
                         }
                         match self.check(file) {
                             Ok(true) => self.report.progress(Progress::FileDone),
-                            Ok(false) => sender.send(file).unwrap(),
+                            Ok(false) => {
+                                let size = download_size(self.dir, &[file]);
+                                self.report.progress(Progress::MoreToDownload(size));
+                                sender.send(file).unwrap();
+                            }
                             Err(e) => stop(e.into()),
                         }
+                        self.report.progress(Progress::Checked(file.size));
                     }
                 });
             }
@@ -295,7 +304,6 @@ impl<'a> Downloader<'a> {
         } else {
             return Ok(false);
         }
-        self.report.progress(Progress::Bytes(file.size));
         Ok(true)
     }
 
@@ -375,7 +383,6 @@ impl<'a> Downloader<'a> {
                     path: &partial.file.path,
                 });
                 partial.delete()?;
-                partial.start_over();
                 get(0)
             }
             response => response,
@@ -425,21 +432,20 @@ impl<'a> Downloader<'a> {
                 return Ok(());
             }
             self.received.fetch_add(n as u64, Ordering::Relaxed);
+            self.report.progress(Progress::Received(n as u64));
             partial.write(&mut out, &buf[..n])?;
         }
     }
 }
 
-/// What's downloaded of a file so far: its `.tmp`, which an earlier run may have left. Its bytes
-/// are reported as progress. Unless the file gets finished, they're taken back: the next attempt
-/// counts the bytes it starts from itself.
+/// What's downloaded of a file so far: its `.tmp`, which an earlier run may have left. If it has to
+/// be thrown away, its bytes are reported as more to download.
 struct Partial<'a> {
     file: &'a GameFile,
     tmp: PathBuf,
     size: u64,
     /// The checksum of these `size` bytes.
     digest: crc64fast::Digest,
-    finished: bool,
     report: &'a dyn Report,
 }
 
@@ -452,18 +458,19 @@ impl<'a> Partial<'a> {
             tmp: tmp_path(target),
             size: 0,
             digest: crc64fast::Digest::new(),
-            finished: false,
             report,
         };
         let size = fs::metadata(&partial.tmp).map_or(0, |m| m.len());
         if size > file.size {
             report.event(Event::PartialTooBig { path: &file.path });
+            // No more than the file's size counted as downloaded.
+            partial.size = file.size;
             partial.delete()?;
         } else if size > 0 {
             // The checksum covers the whole file, so start with the bytes already downloaded.
             partial.digest = with_retries(|| hash_file(&partial.tmp))
                 .map_err(file_error(FileAction::Read, &partial.tmp))?;
-            partial.count(size);
+            partial.size = size;
         }
         // Nothing gets downloaded for an empty file.
         if file.size == 0 {
@@ -472,20 +479,18 @@ impl<'a> Partial<'a> {
         Ok(partial)
     }
 
-    fn count(&mut self, bytes: u64) {
-        self.size += bytes;
-        self.report.progress(Progress::Bytes(bytes));
-    }
-
     /// Forgets the bytes so far. [`Partial::writer`] then overwrites them.
     fn start_over(&mut self) {
-        self.report.progress(Progress::BytesUndone(self.size));
+        self.report.progress(Progress::MoreToDownload(self.size));
         self.size = 0;
         self.digest = crc64fast::Digest::new();
     }
 
-    fn delete(&self) -> Result<(), FileError> {
-        remove_file(&self.tmp).map(drop)
+    /// Deletes the `.tmp` and starts over.
+    fn delete(&mut self) -> Result<(), FileError> {
+        remove_file(&self.tmp)?;
+        self.start_over();
+        Ok(())
     }
 
     /// The `.tmp`, to add bytes after those so far.
@@ -505,7 +510,7 @@ impl<'a> Partial<'a> {
         out.write_all(bytes)
             .map_err(file_error(FileAction::Write, &self.tmp))?;
         self.digest.write(bytes);
-        self.count(bytes.len() as u64);
+        self.size += bytes.len() as u64;
         Ok(())
     }
 
@@ -531,16 +536,7 @@ impl<'a> Partial<'a> {
                 got: crc,
             });
         }
-        self.finished = true;
         Ok(())
-    }
-}
-
-impl Drop for Partial<'_> {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.report.progress(Progress::BytesUndone(self.size));
-        }
     }
 }
 
@@ -608,7 +604,7 @@ mod tests {
         let report = Recorder::default();
         let downloaded = download_all(&test_client(), &nowhere, &[&file], &dir, &report).unwrap();
         assert_eq!(downloaded, 0);
-        assert_eq!(report.bytes(), 3);
+        assert_eq!((report.checked(), report.left()), (3, 0));
         assert!(!dir.join("x.dll.tmp").exists(), "leftover .tmp deleted");
         replace_files(&dir, &[&file]).unwrap();
         assert_eq!(fs::read(dir.join("x.dll")).unwrap(), b"abc");
@@ -660,16 +656,17 @@ mod tests {
         // The missing files come first, and are more than can be downloaded at once.
         let files: Vec<&GameFile> = missing.iter().chain(&damaged).chain(&good).collect();
         let report = Recorder::default();
-        let good_bytes: u64 = good.iter().map(|f| f.size).sum();
+        let to_check: u64 = good.iter().chain(&damaged).map(|f| f.size).sum();
         let downloaded = thread::scope(|scope| {
             let download =
                 scope.spawn(|| download_all(&test_client(), &release, &files, &dir, &report));
-            let checked = eventually(|| report.bytes() == good_bytes);
+            let checked = eventually(|| report.checked() == to_check);
             drop(closed);
-            assert!(checked, "bytes checked: {}", report.bytes());
+            assert!(checked, "bytes checked: {}", report.checked());
             download.join().unwrap().unwrap()
         });
         assert_eq!(downloaded, missing.len() + damaged.len());
+        assert_eq!(report.left(), 0);
         replace_files(&dir, &files).unwrap();
         for file in files {
             let content = fs::read_to_string(dir.join(&file.path)).unwrap();
@@ -689,7 +686,7 @@ mod tests {
             let release = release_from(host);
             let downloaded = download_all(&test_client(), &release, &files, &dir, &report).unwrap();
             assert_eq!(downloaded, 1);
-            assert_eq!(report.bytes(), 5);
+            assert_eq!((report.checked(), report.left()), (5, 0));
             assert_eq!(fs::read(&tmp).unwrap(), b"file0");
             report.received()
         };
@@ -712,15 +709,19 @@ mod tests {
         (url, thread::spawn(move || server.join().unwrap().remove(0)))
     }
 
-    /// One download attempt. Checks that its progress counts the whole file, or nothing if it
-    /// fails, whatever was there before.
+    /// One download attempt. Checks that its progress matches what's left to download afterwards,
+    /// whether it fails or not.
     fn fetch(url: &str, target: &Path, file: &GameFile) -> Result<(), DownloadError> {
         let (client, report) = (test_client(), Recorder::default());
         let release = release_from("http://127.0.0.1:1");
         let dir = target.parent().unwrap();
+        let left = || {
+            let tmp = fs::metadata(tmp_path(target)).map_or(0, |m| m.len());
+            (file.size - tmp.min(file.size)) as i64
+        };
+        let before = left();
         let result = Downloader::new(&client, &release, dir, &report).attempt(url, target, file);
-        let expected = if result.is_ok() { file.size } else { 0 };
-        assert_eq!(report.bytes(), expected, "{result:?}");
+        assert_eq!(before + report.left(), left(), "{result:?}");
         result
     }
 
@@ -1031,14 +1032,15 @@ mod tests {
             })
             .collect();
         let all: Vec<&GameFile> = files.iter().collect();
-        // One is in place already: it counts as progress, but not as downloaded.
+        // One is in place already, and one partly downloaded.
         fs::create_dir(dir.join("sub")).unwrap();
         fs::write(dir.join(&files[0].path), "file0.bin").unwrap();
+        fs::write(tmp_path(&dir.join(&files[1].path)), "file").unwrap();
         let report = Recorder::default();
         let downloaded = download_all(&test_client(), &release, &all, &dir, &report).unwrap();
         assert_eq!(downloaded, 24);
         let total: u64 = files.iter().map(|f| f.size).sum();
-        assert_eq!(report.bytes(), total);
+        assert_eq!((report.checked(), report.left()), (files[0].size, 0));
         assert_eq!(report.received(), total - files[0].size);
         replace_files(&dir, &all).unwrap();
         for f in &files {
@@ -1076,7 +1078,8 @@ mod tests {
                 .unwrap()
                 .to_path_buf();
             download_all(&api.client, &release, &[file], &dir, &report).unwrap();
-            assert_eq!(report.bytes(), file.size, "{} {}", server.name, file.path);
+            assert_eq!(report.left(), 0, "{} {}", server.name, file.path);
+            assert_eq!(report.received(), file.size);
             fs::remove_dir_all(&dir).unwrap();
         }
     }

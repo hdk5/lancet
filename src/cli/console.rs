@@ -2,6 +2,7 @@
 //! as one progress line redrawn in place, or a plain line every 5 seconds when output isn't a
 //! terminal. Colors are left out there too, and when `NO_COLOR` is set.
 
+use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,9 @@ use std::thread;
 use std::time::Duration;
 
 use console::{Style, Term};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{
+    BinaryBytes, HumanDuration, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle,
+};
 
 use super::text::{self, Line, Message};
 use crate::core::{Error, Event, Progress, Report};
@@ -32,10 +35,85 @@ pub struct Console {
 /// A download in progress.
 struct Download {
     bar: ProgressBar,
+    work: Work,
     files: usize,
     done: AtomicUsize,
     /// Set when the download ends, to stop the plain-line thread.
     finished: Arc<AtomicBool>,
+}
+
+/// What there is to check and to download. Both go on at once at very different speeds, so each is
+/// a hidden bar of its own, for its speed and time left. Neither ever goes back.
+#[derive(Clone)]
+struct Work {
+    /// The size of all files, also what was found downloaded.
+    total: u64,
+    check: ProgressBar,
+    download: ProgressBar,
+}
+
+impl Work {
+    fn new(total: u64, to_check: u64, to_download: u64) -> Self {
+        let hidden =
+            |bytes| ProgressBar::with_draw_target(Some(bytes), ProgressDrawTarget::hidden());
+        Work {
+            total,
+            check: hidden(to_check),
+            download: hidden(to_download),
+        }
+    }
+
+    fn more_to_download(&self, bytes: u64) {
+        // The time without anything to download doesn't count for the speed.
+        if left(&self.download) == 0 {
+            self.download.reset_eta();
+        }
+        self.download.inc_length(bytes);
+    }
+
+    /// The bytes that are neither left to check nor to download.
+    fn done(&self) -> u64 {
+        self.total
+            .saturating_sub(left(&self.check) + left(&self.download))
+    }
+
+    /// Whether to show the download rather than the check: until only the check goes on.
+    fn downloading(&self) -> bool {
+        left(&self.download) > 0 || left(&self.check) == 0
+    }
+
+    fn label(&self) -> &'static str {
+        match self.downloading() {
+            true => text::DOWNLOADING,
+            false => text::CHECKING,
+        }
+    }
+
+    /// The bytes per second of what the label says.
+    fn speed(&self) -> u64 {
+        match self.downloading() {
+            true => self.download.per_sec() as u64,
+            false => self.check.per_sec() as u64,
+        }
+    }
+
+    /// The time until both are finished, once their speeds are known.
+    fn time_left(&self) -> Option<Duration> {
+        let mut longest = Duration::ZERO;
+        for bar in [&self.check, &self.download] {
+            if left(bar) > 0 {
+                longest = match bar.per_sec() > 0.0 {
+                    true => longest.max(bar.eta()),
+                    false => return None,
+                };
+            }
+        }
+        Some(longest)
+    }
+}
+
+fn left(bar: &ProgressBar) -> u64 {
+    bar.length().unwrap_or(0).saturating_sub(bar.position())
 }
 
 impl Console {
@@ -100,35 +178,53 @@ impl Console {
         }
     }
 
-    fn start(&self, files: usize, bytes: u64) {
-        let bar = ProgressBar::new(bytes);
+    fn start(&self, files: usize, work: Work) {
+        let bar = ProgressBar::new(work.total).with_position(work.done());
         let (_, columns) = Term::stderr().size();
         // On a narrow terminal, the bar gets the room that's left, and the label none.
         let start = match columns < BAR_WIDTH + NUMBERS_WIDTH {
             true => "{percent:>3}% {wide_bar:.cyan/dim}".into(),
             false => format!(
-                "{{prefix:>{LABEL_WIDTH}.cyan.bright.bold}} {{percent:>3}}% {{bar:{BAR_WIDTH}.cyan/dim}}"
+                "{{label:>{LABEL_WIDTH}.cyan.bright.bold}} {{percent:>3}}% {{bar:{BAR_WIDTH}.cyan/dim}}"
             ),
         };
-        let numbers =
-            "{binary_bytes}/{binary_total_bytes}  {binary_bytes_per_sec}  ETA {eta}  {msg}";
+        let numbers = "{binary_bytes}/{binary_total_bytes}  {speed}  ETA {time_left}  {msg}";
+        // The bar's own speed and time left would mix those of the check and the download.
+        let key = |write: fn(&Work, &mut dyn fmt::Write) -> fmt::Result| {
+            let work = work.clone();
+            move |_: &ProgressState, out: &mut dyn fmt::Write| {
+                let _ = write(&work, out);
+            }
+        };
         // Characters that the usual Windows console fonts have, and that tell the two parts of the
         // bar apart without colors.
         bar.set_style(
             ProgressStyle::with_template(&format!("{start}  {numbers}"))
                 .expect("valid template")
+                .with_key("label", key(|work, out| out.write_str(work.label())))
+                .with_key(
+                    "speed",
+                    key(|work, out| write!(out, "{}/s", BinaryBytes(work.speed()))),
+                )
+                .with_key(
+                    "time_left",
+                    key(|work, out| match work.time_left() {
+                        Some(time) => write!(out, "{:#}", HumanDuration(time)),
+                        None => out.write_str("-"),
+                    }),
+                )
                 .progress_chars("━╸─"),
         );
-        bar.set_prefix(text::PROGRESS);
         bar.set_message(text::files_done(0, files));
         bar.enable_steady_tick(Duration::from_millis(200));
         let finished = Arc::new(AtomicBool::new(false));
         if bar.is_hidden() {
-            let (bar, finished) = (bar.clone(), finished.clone());
-            thread::spawn(move || report_periodically(&bar, &finished));
+            let (bar, work, finished) = (bar.clone(), work.clone(), finished.clone());
+            thread::spawn(move || report_periodically(&bar, &work, &finished));
         }
         *self.download.lock().unwrap() = Some(Download {
             bar,
+            work,
             files,
             done: AtomicUsize::new(0),
             finished,
@@ -138,6 +234,7 @@ impl Console {
     fn with_bar(&self, f: impl FnOnce(&Download)) {
         if let Some(d) = &*self.download.lock().unwrap() {
             f(d);
+            d.bar.set_position(d.work.done());
         }
     }
 }
@@ -156,9 +253,15 @@ impl Report for Console {
 
     fn progress(&self, progress: Progress) {
         match progress {
-            Progress::Started { files, bytes } => self.start(files, bytes),
-            Progress::Bytes(n) => self.with_bar(|d| d.bar.inc(n)),
-            Progress::BytesUndone(n) => self.with_bar(|d| d.bar.dec(n)),
+            Progress::Started {
+                files,
+                bytes,
+                to_check,
+                to_download,
+            } => self.start(files, Work::new(bytes, to_check, to_download)),
+            Progress::Checked(n) => self.with_bar(|d| d.work.check.inc(n)),
+            Progress::Received(n) => self.with_bar(|d| d.work.download.inc(n)),
+            Progress::MoreToDownload(n) => self.with_bar(|d| d.work.more_to_download(n)),
             Progress::FileDone => self.with_bar(|d| {
                 let done = d.done.fetch_add(1, Ordering::Relaxed) + 1;
                 d.bar.set_message(text::files_done(done, d.files));
@@ -183,15 +286,59 @@ pub fn pause_if_own() {
 }
 
 /// When output isn't a terminal, the bar is hidden: print a plain line every 5 seconds instead.
-fn report_periodically(bar: &ProgressBar, finished: &AtomicBool) {
+fn report_periodically(bar: &ProgressBar, work: &Work, finished: &AtomicBool) {
     let mut ticks = 0;
     while !finished.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
         ticks += 1;
         if ticks % 50 == 0 && !finished.load(Ordering::Relaxed) {
-            let (done, total) = (bar.position(), bar.length().unwrap_or(0));
-            let line = text::progress(done, total, bar.per_sec() as u64, &bar.message());
-            let _ = writeln!(io::stderr(), "{:>LABEL_WIDTH$} {line}", text::PROGRESS);
+            let line = text::progress(work.done(), work.total, work.speed(), &bar.message());
+            let _ = writeln!(io::stderr(), "{:>LABEL_WIDTH$} {line}", work.label());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::time::Instant;
+
+    #[test]
+    fn work_done_and_left() {
+        // 10 of 100 bytes are in a .tmp.
+        let work = Work::new(100, 40, 50);
+        assert_eq!((work.done(), work.label()), (10, "Downloading"));
+        // A damaged file moves from one to the other.
+        work.more_to_download(15);
+        work.check.inc(15);
+        assert_eq!(work.done(), 10);
+        work.download.inc(65);
+        assert_eq!((work.done(), work.label()), (75, "Checking"));
+        work.check.inc(25);
+        assert_eq!((work.done(), work.label()), (100, "Downloading"));
+        assert_eq!(work.time_left(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn speed_and_time_left() {
+        let started = Instant::now();
+        let work = Work::new(1_000_000, 1_000_000, 0);
+        assert_eq!(work.time_left(), None);
+        thread::sleep(Duration::from_millis(300));
+        work.check.inc(900_000);
+        assert!(work.speed() > 0);
+        assert!(work.time_left().is_some());
+
+        // The speed of the check doesn't count for the download, nor the time before it.
+        work.more_to_download(1000);
+        assert_eq!(work.time_left(), None);
+        thread::sleep(Duration::from_millis(50));
+        work.download.inc(500);
+        let speed = work.speed() as f64;
+        let since_start = 500.0 / started.elapsed().as_secs_f64();
+        assert!(speed > 1.5 * since_start, "{speed} {since_start}");
+        assert!(speed < 500.0 / 0.05 * 1.1, "{speed}");
+        assert!(work.time_left().is_some());
     }
 }

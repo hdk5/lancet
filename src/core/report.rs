@@ -160,12 +160,22 @@ pub struct DownloadSize {
 
 /// How a download goes on.
 pub enum Progress {
-    /// A download of this many files and bytes starts.
-    Started { files: usize, bytes: u64 },
-    /// Bytes downloaded, or found already downloaded.
-    Bytes(u64),
-    /// Bytes counted by a failed attempt, taken back: the next attempt counts its own.
-    BytesUndone(u64),
+    /// A download of this many files and bytes starts. What's neither to check nor to download is
+    /// in `.tmp` files of an earlier run.
+    Started {
+        files: usize,
+        bytes: u64,
+        to_check: u64,
+        to_download: u64,
+    },
+    /// A file of this many bytes was checked. If it's damaged, [`Progress::MoreToDownload`] came
+    /// before this.
+    Checked(u64),
+    /// Bytes came from the server.
+    Received(u64),
+    /// This many more bytes have to be downloaded: a file is damaged, or bytes that were already
+    /// downloaded are thrown away.
+    MoreToDownload(u64),
     /// A file is downloaded and checked, or found already in place.
     FileDone,
     /// The download is over, whether it succeeded or not.

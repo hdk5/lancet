@@ -61,8 +61,11 @@ pub enum Message {
     DetailWarning(String),
 }
 
-/// The label of a download's progress.
-pub const PROGRESS: &str = "Progress";
+/// The label of the progress line while there's something to download.
+pub const DOWNLOADING: &str = "Downloading";
+
+/// The label of the progress line while files are only checked.
+pub const CHECKING: &str = "Checking";
 
 /// The message for an event.
 pub fn event(event: &Event) -> Message {

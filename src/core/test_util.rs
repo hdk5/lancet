@@ -96,19 +96,25 @@ pub fn eventually(mut check: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Records reported bytes, the total of a finished download and retries of requests, and ignores
+/// Records reported progress, the total of a finished download and retries of requests, and ignores
 /// everything else.
 #[derive(Default)]
 pub struct Recorder {
-    bytes: std::sync::atomic::AtomicI64,
+    checked: std::sync::atomic::AtomicU64,
+    left: std::sync::atomic::AtomicI64,
     received: std::sync::atomic::AtomicU64,
     request_retries: std::sync::atomic::AtomicUsize,
 }
 
 impl Recorder {
-    /// Bytes counted as downloaded.
-    pub fn bytes(&self) -> u64 {
-        self.bytes.load(std::sync::atomic::Ordering::Relaxed) as u64
+    /// Bytes of the files checked.
+    pub fn checked(&self) -> u64 {
+        self.checked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bytes left to download, starting from 0 if no start was reported.
+    pub fn left(&self) -> i64 {
+        self.left.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Bytes that came from the server, as the end of a download reports them.
@@ -140,11 +146,14 @@ impl crate::core::report::Report for Recorder {
     fn progress(&self, progress: crate::core::report::Progress) {
         use crate::core::report::Progress;
         use std::sync::atomic::Ordering;
+        let more = |n: u64| self.left.fetch_add(n as i64, Ordering::Relaxed);
         match progress {
-            Progress::Bytes(n) => self.bytes.fetch_add(n as i64, Ordering::Relaxed),
-            Progress::BytesUndone(n) => self.bytes.fetch_sub(n as i64, Ordering::Relaxed),
-            _ => 0,
-        };
+            Progress::Started { to_download, .. } => drop(more(to_download)),
+            Progress::MoreToDownload(n) => drop(more(n)),
+            Progress::Received(n) => drop(self.left.fetch_sub(n as i64, Ordering::Relaxed)),
+            Progress::Checked(n) => drop(self.checked.fetch_add(n, Ordering::Relaxed)),
+            Progress::FileDone | Progress::Finished => {}
+        }
     }
 }
 
