@@ -96,10 +96,12 @@ pub fn eventually(mut check: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Records reported bytes and retries of requests, and ignores everything else.
+/// Records reported bytes, the total of a finished download and retries of requests, and ignores
+/// everything else.
 #[derive(Default)]
 pub struct Recorder {
     bytes: std::sync::atomic::AtomicI64,
+    received: std::sync::atomic::AtomicU64,
     request_retries: std::sync::atomic::AtomicUsize,
 }
 
@@ -107,6 +109,11 @@ impl Recorder {
     /// Bytes counted as downloaded.
     pub fn bytes(&self) -> u64 {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed) as u64
+    }
+
+    /// Bytes that came from the server, as the end of a download reports them.
+    pub fn received(&self) -> u64 {
+        self.received.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn request_retries(&self) -> usize {
@@ -117,9 +124,16 @@ impl Recorder {
 
 impl crate::core::report::Report for Recorder {
     fn event(&self, event: crate::core::report::Event<'_>) {
-        if let crate::core::report::Event::RequestRetry { .. } = event {
-            self.request_retries
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        use crate::core::report::Event;
+        use std::sync::atomic::Ordering;
+        match event {
+            Event::RequestRetry { .. } => {
+                self.request_retries.fetch_add(1, Ordering::Relaxed);
+            }
+            Event::Downloaded { bytes, .. } => {
+                self.received.fetch_add(bytes, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 

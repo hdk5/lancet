@@ -54,7 +54,7 @@ lancet keeps no settings. It works out both every time:
 - **Folder:** it looks for an install in the current folder and in `Arknights_EN`, `Arknights_JP` and `Arknights_KR` inside it. When there's none, it installs into `Arknights_<server>` there. Double-clicking runs it in its own folder; in a terminal, it's the folder you're in.
 - **Server:** the server of the install it finds. With no install yet, your system language decides: Japanese → JP, Korean → KR, anything else → EN.
 
-It always prints what it chose and why, e.g. `Server: JP (from locale ja-JP)`. To choose yourself:
+It always prints what it chose and why, e.g. `Server JP (from locale ja-JP)`. To choose yourself:
 
 ```
 lancet --server kr

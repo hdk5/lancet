@@ -4,9 +4,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::Error::RequireHttpsOnly;
 use ureq::http::header::{CONTENT_RANGE, RANGE};
@@ -112,6 +112,7 @@ pub fn download_all(
         }
     }
     let downloader = Downloader::new(client, release, dir, report);
+    let started = Instant::now();
     report.progress(Progress::Started {
         files: files.len(),
         bytes: files.iter().map(|f| f.size).sum(),
@@ -119,6 +120,13 @@ pub fn download_all(
     let result = downloader.rounds(files);
     report.progress(Progress::Finished);
     result?;
+    let bytes = downloader.received.into_inner();
+    if bytes > 0 {
+        report.event(Event::Downloaded {
+            bytes,
+            time: started.elapsed(),
+        });
+    }
     Ok(downloader.downloaded.into_inner())
 }
 
@@ -135,6 +143,8 @@ struct Downloader<'a> {
     stop: AtomicBool,
     /// How many files were downloaded, leaving out those found in place.
     downloaded: AtomicUsize,
+    /// How many bytes came from the server, failed attempts included.
+    received: AtomicU64,
 }
 
 impl<'a> Downloader<'a> {
@@ -152,6 +162,7 @@ impl<'a> Downloader<'a> {
             report,
             stop: AtomicBool::new(false),
             downloaded: AtomicUsize::new(0),
+            received: AtomicU64::new(0),
         }
     }
 
@@ -354,6 +365,7 @@ impl<'a> Downloader<'a> {
             if n == 0 {
                 return Ok(());
             }
+            self.received.fetch_add(n as u64, Ordering::Relaxed);
             partial.write(&mut out, &buf[..n])?;
         }
     }
@@ -871,10 +883,15 @@ mod tests {
             })
             .collect();
         let all: Vec<&GameFile> = files.iter().collect();
+        // One is in place already: it counts as progress, but not as downloaded.
+        fs::create_dir(dir.join("sub")).unwrap();
+        fs::write(dir.join(&files[0].path), "file0.bin").unwrap();
         let report = Recorder::default();
         let downloaded = download_all(&test_client(), &release, &all, &dir, &report).unwrap();
-        assert_eq!(downloaded, 25);
-        assert_eq!(report.bytes(), files.iter().map(|f| f.size).sum::<u64>());
+        assert_eq!(downloaded, 24);
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        assert_eq!(report.bytes(), total);
+        assert_eq!(report.received(), total - files[0].size);
         replace_files(&dir, &all).unwrap();
         for f in &files {
             assert_eq!(

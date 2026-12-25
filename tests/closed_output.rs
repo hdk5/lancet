@@ -27,7 +27,7 @@ fn a_closed_output_is_ignored() {
 
     let output = lancet(closed_pipe(), Stdio::piped());
     let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.starts_with("Error: no Arknights_"), "{errors}");
+    assert!(errors.starts_with("error: no Arknights_"), "{errors}");
     assert_eq!(output.status.code(), Some(1));
     // The error itself can't be shown either, but the exit code is still right.
     let output = lancet(Stdio::null(), closed_pipe());

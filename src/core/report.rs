@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::core::api::{FeedError, RequestError};
 use crate::core::commands::Target;
@@ -122,6 +123,12 @@ pub enum Event<'a> {
         files: usize,
         round: usize,
         rounds: usize,
+    },
+    /// All downloads are done. `bytes` came from the server, leaving out what was found in place;
+    /// `time` includes checking that. Not reported if nothing came.
+    Downloaded {
+        bytes: u64,
+        time: Duration,
     },
 
     DeletedFile {

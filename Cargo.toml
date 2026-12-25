@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive"] }
+console = { version = "0.16.8", default-features = false, features = ["std"] }
 crc64fast = "1.1.0"
 indicatif = "0.18.6"
 md-5 = "0.11.0"

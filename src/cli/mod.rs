@@ -70,17 +70,17 @@ fn run(command: Option<Command>, options: &Options, console: &Console) -> Result
 /// server that can't be asked for the latest version is part of the status, not an error.
 fn status(options: &Options, console: &Console) -> Result<(), Error> {
     let target = core::find_target(options, console)?;
-    console.info(&text::status(&target));
+    console.status(&text::status(&target));
     let latest = match target.latest(console) {
         Ok(latest) => latest,
         Err(e) => {
-            console.info(&text::status_no_latest(&e));
+            console.status(&[text::status_no_latest(&e)]);
             return Ok(());
         }
     };
-    console.info(&text::status_latest(latest.version(), latest.up_to_date));
+    console.status(&[text::status_latest(latest.version(), latest.up_to_date)]);
     if !latest.up_to_date {
-        console.info(&text::status_download(&latest.download_size()?));
+        console.status(&[text::status_download(&latest.download_size()?)]);
     }
     Ok(())
 }

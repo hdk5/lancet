@@ -1,11 +1,12 @@
 //! The wording of `core`'s events, progress and errors.
 //!
 //! No message is put together by the rules of English grammar. A count goes after a label
-//! ("Deleted files: 1"), so it reads right for any number, and what's filled in is a value or a
+//! ("files: 1"), so it reads right for any number, and what's filled in is a value or a
 //! label of its own, never a verb or an article: a message that varies more is written out whole.
 
 use std::ffi::OsString;
 use std::path::{MAIN_SEPARATOR_STR, Path};
+use std::time::Duration;
 
 use indicatif::BinaryBytes;
 
@@ -18,47 +19,76 @@ use crate::core::{
 /// How many of the files that couldn't be downloaded an error names.
 const FAILED_SHOWN: usize = 10;
 
-/// Where and when a line is shown.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind {
-    /// Normal output.
-    Info,
-    /// Something went wrong, but the work goes on: shown on stderr.
-    Warning,
-    /// Shown only with `-v`.
-    Detail,
-    /// Shown only with `-v`, on stderr.
-    DetailWarning,
+/// A line of normal output: a label, its value, and sometimes a note.
+#[derive(PartialEq, Eq, Debug)]
+pub struct Line {
+    /// Up to 12 characters.
+    pub label: &'static str,
+    pub value: String,
+    /// What explains the value, without being part of it: shown muted, in parentheses.
+    pub note: Option<String>,
 }
 
-/// The line or lines for an event. Empty if there's nothing to say.
-pub fn event(event: &Event) -> (Kind, String) {
-    use Kind::*;
+fn line(label: &'static str, value: impl Into<String>) -> Line {
+    Line {
+        label,
+        value: value.into(),
+        note: None,
+    }
+}
+
+impl Line {
+    fn with_note(self, note: impl Into<String>) -> Self {
+        Line {
+            note: Some(note.into()),
+            ..self
+        }
+    }
+}
+
+/// What to show for an event.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Message {
+    /// Normal output. No lines if there's nothing to say.
+    Status(Vec<Line>),
+    /// Something to know about what happens next.
+    Note(String),
+    /// Something went wrong, but the work goes on: shown on stderr.
+    Warning(String),
+    /// Shown only with `-v`.
+    Detail(Line),
+    /// Shown only with `-v`, on stderr.
+    DetailWarning(String),
+}
+
+/// The label of a download's progress.
+pub const PROGRESS: &str = "Progress";
+
+/// The message for an event.
+pub fn event(event: &Event) -> Message {
+    use Message::*;
+    let status = |label, value| Status(vec![line(label, value)]);
     match event {
         Event::Chosen { target, new_folder } => {
-            let note = if *new_folder { " (new folder)" } else { "" };
-            let text = format!(
-                "Server:   {} ({})\nLocation: {}{note}",
-                target.server.name,
-                server_source(&target.source),
-                target.folder.dir.display()
-            );
-            (Info, text)
+            let location = match new_folder {
+                true => location(target).with_note("new folder"),
+                false => location(target),
+            };
+            Status(vec![server(target), location])
         }
         Event::SeveralInstalls { server, dirs } => {
             let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
-            let text = format!(
-                "Several complete {} installs found: {}; using the first",
+            Warning(format!(
+                "several complete {} installs found: {}; using the first",
                 server.tag,
                 dirs.join(", ")
-            );
-            (Warning, text)
+            ))
         }
 
-        Event::LauncherVersion { version, url } => (
-            Detail,
-            format!("Official launcher version {version}, from {url}"),
-        ),
+        Event::LauncherVersion { version, url } => Detail(line(
+            "Launcher",
+            format!("official version {version}, from {url}"),
+        )),
         Event::NoLauncherVersion {
             url,
             fallback,
@@ -68,48 +98,41 @@ pub fn event(event: &Event) -> (Kind, String) {
                 FeedError::Request(e) => with_sources(e),
                 FeedError::NoVersion => "no version found".into(),
             };
-            let text =
-                format!("Couldn't read {url}, so sending launcher version {fallback}: {error}");
-            (Detail, text)
+            Detail(line(
+                "Launcher",
+                format!("couldn't read {url}, so sending launcher version {fallback}: {error}"),
+            ))
         }
         Event::RequestRetry {
             error,
             attempt,
             attempts,
-        } => {
-            let error = request_error(error);
-            let text =
-                format!("Request failed: {error}; retrying (attempt {attempt} of {attempts})");
-            (Warning, text)
-        }
-        Event::GettingFileList { version } => {
-            (Detail, format!("Getting the file list of {version}"))
-        }
-        Event::NoOldFileList { version, error: e } => {
-            let text = format!(
-                "Couldn't get the file list of {version}, using the one in manifest.json: {}",
-                error(e)
-            );
-            (Warning, text)
-        }
+        } => Warning(format!(
+            "request failed: {}; retrying (attempt {attempt} of {attempts})",
+            request_error(error)
+        )),
+        Event::GettingFileList { version } => Detail(line("File list", *version)),
+        Event::NoOldFileList { version, error: e } => Warning(format!(
+            "couldn't get the file list of {version}, using the one in manifest.json: {}",
+            error(e)
+        )),
 
-        Event::NoUpdateCheck(e) => (Warning, format!("Couldn't check for updates: {}", error(e))),
+        Event::NoUpdateCheck(e) => Warning(format!("couldn't check for updates: {}", error(e))),
         Event::UpToDate { server, version } => {
-            (Info, format!("{} {version} is up to date", server.tag))
+            status("Up to date", format!("{} {version}", server.tag))
         }
-        Event::Repairing(damage) => (
-            Info,
-            format!("Repairing the install ({})", damage_text(*damage)),
+        Event::Repairing(damage) => status(
+            "Repairing",
+            format!("the install ({})", damage_text(*damage)),
         ),
         Event::Updating { server, from, to } => {
-            (Info, format!("Updating {} {from} to {to}", server.tag))
+            status("Updating", format!("{} {from} -> {to}", server.tag))
         }
-        Event::Resuming { server } => (
-            Info,
-            format!("Finishing or repairing the {} install", server.tag),
-        ),
+        Event::Resuming { server } => Status(vec![
+            line("Completing", server.tag).with_note("unfinished or damaged install"),
+        ]),
         Event::Installing { server, version } => {
-            (Info, format!("Installing {} {version}", server.tag))
+            status("Installing", format!("{} {version}", server.tag))
         }
         Event::Verifying {
             server,
@@ -118,79 +141,86 @@ pub fn event(event: &Event) -> (Kind, String) {
             files,
         } => {
             let tag = server.tag;
-            let text = match from {
-                Some(from) => {
-                    format!("Updating {tag} {from} to {to}, checking all files ({files})")
-                }
-                None => format!("Checking all files of {tag} {to} ({files})"),
-            };
-            (Info, text)
+            let mut lines = Vec::new();
+            if let Some(from) = from {
+                lines.push(line("Updating", format!("{tag} {from} -> {to}")));
+            }
+            lines.push(line("Checking", format!("{tag} {to} (files: {files})")));
+            Status(lines)
         }
         Event::Planned {
             download,
             free,
             delete,
-        } => (Info, planned(download, *free, *delete)),
-        Event::Done => (Info, "Done".into()),
+        } => Status(planned(download, *free, *delete)),
+        Event::Done => status("Done", String::new()),
         Event::Verified {
             files,
             downloaded,
             updated,
         } => {
             let text = match updated {
-                true => format!("Files checked: {files}, downloaded: {downloaded}"),
-                false => format!("Files checked: {files}, repaired: {downloaded}"),
+                true => format!("files: {files}, downloaded: {downloaded}"),
+                false => format!("files: {files}, repaired: {downloaded}"),
             };
-            (Info, text)
+            status("Checked", text)
         }
 
-        Event::AlreadyInPlace { path } => (Detail, format!("{}: already in place", shown(path))),
-        Event::Downloading { path, url } => (Detail, format!("{}: downloading {url}", shown(path))),
-        Event::PartialTooBig { path } => (
-            Detail,
-            format!("{}: the .tmp is too big; starting over", shown(path)),
-        ),
-        Event::CantResume { path } => (
-            Detail,
-            format!("{}: can't resume; starting over", shown(path)),
-        ),
+        Event::AlreadyInPlace { path } => Detail(line("In place", shown(path))),
+        Event::Downloading { path, url } => {
+            Detail(line("Downloading", format!("{} from {url}", shown(path))))
+        }
+        Event::PartialTooBig { path } => Detail(line(
+            "Restarting",
+            format!("{}: the .tmp is too big", shown(path)),
+        )),
+        Event::CantResume { path } => {
+            Detail(line("Restarting", format!("{}: can't resume", shown(path))))
+        }
         Event::DownloadFailed {
             path,
             attempt,
             error,
-        } => (
-            DetailWarning,
-            format!(
-                "{} (attempt {attempt}): {}",
-                shown(path),
-                download_error(error)
-            ),
-        ),
+        } => DetailWarning(format!(
+            "{} (attempt {attempt}): {}",
+            shown(path),
+            download_error(error)
+        )),
         Event::RetryingDownloads {
             files,
             round,
             rounds,
-        } => (
-            Warning,
-            format!("Retrying failed downloads: {files} (round {round} of {rounds})"),
+        } => Warning(format!(
+            "retrying failed downloads: {files} (round {round} of {rounds})"
+        )),
+        Event::Downloaded { bytes, time } => status(
+            "Downloaded",
+            format!("{} in {}", BinaryBytes(*bytes), duration(*time)),
         ),
 
-        Event::DeletedFile { path } => (Detail, format!("Deleted {}", shown(path))),
-        Event::Deleted { files, bytes } => (
-            Info,
-            format!("Deleted files: {files} ({})", BinaryBytes(*bytes)),
+        Event::DeletedFile { path } => Detail(line("Deleted", shown(path))),
+        Event::Deleted { files, bytes } => status(
+            "Deleted",
+            format!("files: {files} ({})", BinaryBytes(*bytes)),
         ),
 
-        Event::Starting(command) => (Info, format!("Starting {}", command_line(command))),
-        Event::NeedsElevation => (
-            Info,
-            "It needs administrator rights: Windows will ask for them.".into(),
-        ),
-        Event::StartedUnwatched { name } => (
-            Info,
-            format!("Started {name}, but Windows gave no way to watch it"),
-        ),
+        Event::Starting(command) => status("Starting", command_line(command)),
+        Event::NeedsElevation => {
+            Note("the game needs administrator rights: Windows will ask for them".into())
+        }
+        Event::StartedUnwatched { name } => Note(format!(
+            "started {name}, but Windows gave no way to watch it"
+        )),
     }
+}
+
+fn server(target: &Target) -> Line {
+    line("Server", target.server.name).with_note(server_source(&target.source))
+}
+
+/// The install folder.
+fn location(target: &Target) -> Line {
+    line("Location", target.folder.dir.display().to_string())
 }
 
 /// How many files of a download are done, for the progress line.
@@ -210,7 +240,18 @@ pub fn progress(done: u64, total: u64, per_second: u64, files_done: &str) -> Str
     )
 }
 
-/// An error, after "Error: " or as the reason in another message.
+/// A duration as "1h 2m 3s", rounded up to a whole second.
+fn duration(time: Duration) -> String {
+    let seconds = time.as_millis().div_ceil(1000);
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match (h, m) {
+        (0, 0) => format!("{s}s"),
+        (0, _) => format!("{m}m {s}s"),
+        _ => format!("{h}h {m}m {s}s"),
+    }
+}
+
+/// An error, after "error: " or as the reason in another message.
 pub fn error(e: &Error) -> String {
     match e {
         Error::CurrentDir(e) => format!("can't read the current directory: {}", with_sources(e)),
@@ -333,49 +374,48 @@ fn server_source(source: &ServerSource) -> String {
 }
 
 /// The part of the status that needs no server.
-pub fn status(target: &Target) -> String {
-    let (note, installed) = match &target.folder.state {
-        Some(State::Complete(installed)) => ("", installed.version.as_str()),
-        Some(State::Incomplete) => (" (incomplete)", "-"),
-        None => (" (new install)", "-"),
+pub fn status(target: &Target) -> Vec<Line> {
+    let location = location(target);
+    let (location, installed) = match &target.folder.state {
+        Some(State::Complete(installed)) => (location, installed.version.as_str()),
+        Some(State::Incomplete) => (location.with_note("incomplete"), "-"),
+        None => (location.with_note("new install"), "-"),
     };
-    format!(
-        "Server:    {} ({})\nLocation:  {}{note}\nInstalled: {installed}",
-        target.server.name,
-        server_source(&target.source),
-        target.folder.dir.display()
-    )
+    vec![server(target), location, line("Installed", installed)]
 }
 
 /// The latest version, for the status.
-pub fn status_latest(version: &str, up_to_date: bool) -> String {
+pub fn status_latest(version: &str, up_to_date: bool) -> Line {
     let note = if up_to_date { " (up to date)" } else { "" };
-    format!("Latest:    {version}{note}")
+    line("Latest", format!("{version}{note}"))
 }
 
 /// Why the status has no latest version.
-pub fn status_no_latest(e: &Error) -> String {
-    format!("Latest:    couldn't check: {}", error(e))
+pub fn status_no_latest(e: &Error) -> Line {
+    line("Latest", format!("couldn't check: {}", error(e)))
 }
 
 /// What an install or update would download, for the status.
-pub fn status_download(size: &DownloadSize) -> String {
-    format!("Download:  {}", download_size(size))
+pub fn status_download(size: &DownloadSize) -> Line {
+    line("Download", download_size(size))
 }
 
 /// What will be downloaded and deleted, a line each. Nothing to download or delete has no line.
-fn planned(download: &DownloadSize, free: Option<u64>, delete: usize) -> String {
+fn planned(download: &DownloadSize, free: Option<u64>, delete: usize) -> Vec<Line> {
     let mut lines = Vec::new();
     if download.files > 0 {
         let free = free.map_or(String::new(), |n| {
             format!(", free space: {}", BinaryBytes(n))
         });
-        lines.push(format!("Download: {}{free}", download_size(download)));
+        lines.push(line(
+            "Download",
+            format!("{}{free}", download_size(download)),
+        ));
     }
     if delete > 0 {
-        lines.push(format!("Files to delete: {delete}"));
+        lines.push(line("Delete", format!("files: {delete}")));
     }
-    lines.join("\n")
+    lines
 }
 
 fn download_size(size: &DownloadSize) -> String {
@@ -545,6 +585,14 @@ mod tests {
     }
 
     #[test]
+    fn durations() {
+        let text = |ms| duration(Duration::from_millis(ms));
+        assert_eq!(text(300), "1s");
+        assert_eq!(text(78_000), "1m 18s");
+        assert_eq!(text(3_600_000), "1h 0m 0s");
+    }
+
+    #[test]
     fn commands_can_be_typed_back() {
         let words = ["sh", "-c", r#"printf "%s" "/a b/x.exe""#, "", "it's"];
         let shown = command_line(&words.map(OsString::from));
@@ -588,23 +636,26 @@ mod tests {
         };
         assert_eq!(
             chosen(ServerSource::Locale("ja-JP".into()), true),
-            (
-                Kind::Info,
-                "Server:   JP (from locale ja-JP)\nLocation: games (new folder)".into()
-            )
+            Message::Status(vec![
+                line("Server", "JP").with_note("from locale ja-JP"),
+                line("Location", "games").with_note("new folder")
+            ])
         );
         let several = ServerSource::SeveralInstalls(vec![Server::JP, Server::KR]);
         assert_eq!(
-            chosen(several, false).1,
-            "Server:   JP (installs found for JP, KR; choose another with --server)\n\
-             Location: games"
+            chosen(several, false),
+            Message::Status(vec![
+                line("Server", "JP")
+                    .with_note("installs found for JP, KR; choose another with --server"),
+                line("Location", "games")
+            ])
         );
     }
 
     #[test]
     fn status_lines() {
         let shown = |state| {
-            status(&Target {
+            let lines = status(&Target {
                 server: Server::KR,
                 source: ServerSource::Given,
                 folder: Folder {
@@ -612,8 +663,13 @@ mod tests {
                     source: FolderSource::Given,
                     state,
                 },
-            })
+            });
+            let [server, location, installed] = lines.try_into().unwrap();
+            assert_eq!(server, line("Server", "KR").with_note("from --server"));
+            (location, installed)
         };
+        let location = || line("Location", "games");
+        let not_installed = || line("Installed", "-");
         let installed = Installed {
             version: "43.0.0".into(),
             exe: "Arknights".into(),
@@ -621,21 +677,21 @@ mod tests {
         };
         assert_eq!(
             shown(Some(State::Complete(installed))),
-            "Server:    KR (from --server)\nLocation:  games\nInstalled: 43.0.0"
+            (location(), line("Installed", "43.0.0"))
         );
         assert_eq!(
             shown(Some(State::Incomplete)),
-            "Server:    KR (from --server)\nLocation:  games (incomplete)\nInstalled: -"
+            (location().with_note("incomplete"), not_installed())
         );
         assert_eq!(
             shown(None),
-            "Server:    KR (from --server)\nLocation:  games (new install)\nInstalled: -"
+            (location().with_note("new install"), not_installed())
         );
         assert_eq!(
             status_latest("43.0.0", true),
-            "Latest:    43.0.0 (up to date)"
+            line("Latest", "43.0.0 (up to date)")
         );
-        assert_eq!(status_latest("43.0.0", false), "Latest:    43.0.0");
+        assert_eq!(status_latest("43.0.0", false), line("Latest", "43.0.0"));
     }
 
     #[test]
@@ -647,13 +703,19 @@ mod tests {
         };
         assert_eq!(
             planned(&size(1), Some(1024), 2),
-            "Download: 2.00 KiB (files: 1 of 3172), free space: 1.00 KiB\nFiles to delete: 2"
+            [
+                line(
+                    "Download",
+                    "2.00 KiB (files: 1 of 3172), free space: 1.00 KiB"
+                ),
+                line("Delete", "files: 2")
+            ]
         );
         assert_eq!(
             planned(&size(1), None, 0),
-            "Download: 2.00 KiB (files: 1 of 3172)"
+            [line("Download", "2.00 KiB (files: 1 of 3172)")]
         );
-        assert_eq!(planned(&size(0), Some(1024), 0), "");
+        assert_eq!(planned(&size(0), Some(1024), 0), []);
     }
 
     #[test]
