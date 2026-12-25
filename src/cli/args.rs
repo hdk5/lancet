@@ -2,16 +2,37 @@
 
 use std::path::PathBuf;
 
+use clap::builder::styling::{AnsiColor, Style, Styles};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 
 use crate::core::Server;
 
+/// For headings.
+const HEADING: Style = AnsiColor::BrightGreen.on_default().bold();
+
+/// For what can be typed as it is.
+const LITERAL: Style = AnsiColor::BrightCyan.on_default().bold();
+
+/// The colors of the help and of errors in the options, to go with those of `console`.
+const STYLES: Styles = Styles::styled()
+    .header(HEADING)
+    .usage(HEADING)
+    .literal(LITERAL)
+    .placeholder(AnsiColor::Cyan.on_default())
+    .context_value(LITERAL)
+    .error(AnsiColor::BrightRed.on_default().bold())
+    .valid(LITERAL)
+    .invalid(AnsiColor::BrightYellow.on_default().bold());
+
 #[derive(Parser)]
 #[command(
     version,
+    styles = STYLES,
     about = "Minimal launcher and updater for the Arknights PC client",
-    after_help = "Without a command: install or update as needed, then start the game."
+    after_help = format!(
+        "{HEADING}Without a command:{HEADING:#} install or update as needed, then start the game."
+    )
 )]
 pub struct Args {
     #[command(subcommand)]
@@ -29,13 +50,16 @@ pub struct Args {
     /// Arknights_EN, _JP or _KR folder, else a new Arknights_<server> folder there]
     #[arg(long, global = true)]
     pub path: Option<PathBuf>,
-    /// How to start the game, like Steam's launch options: %command% stands for the game and its
-    /// params, as in "umu-run %command%"; without it, the words go after the game's params
     #[arg(
         long,
         global = true,
         value_name = "COMMAND",
-        allow_hyphen_values = true
+        allow_hyphen_values = true,
+        help = format!(
+            "How to start the game, like Steam's launch options: {LITERAL}%command%{LITERAL:#} \
+             stands for the game and its params, as in \"{LITERAL}umu-run %command%{LITERAL:#}\"; \
+             without it, the words go after the game's params"
+        )
     )]
     pub commandline: Option<String>,
     /// Print URLs, per-file actions and retries
