@@ -23,37 +23,35 @@ pub fn replace_files(dir: &Path, files: &[&GameFile]) -> Result<(), FileError> {
 }
 
 /// Deletes the files in `delete`, then any `<path>.tmp` still there whose `<path>` is in
-/// `known`, the old and new file lists, then the folders those deletions left empty.
-/// Reports each path deleted, then how many files and bytes.
+/// `known`, the old and new file lists, and the folders those deletions leave empty.
+/// Reports each path as it's deleted, then how many files and bytes.
 pub fn delete_files(
     dir: &Path,
     delete: &[String],
     known: &[String],
     report: &dyn Report,
 ) -> Result<(), FileError> {
-    let mut deleted = Vec::new();
+    let (mut files, mut bytes) = (0, 0);
+    let mut deleted = |path: &str, file: &Path, size: u64| {
+        remove_empty_folders(dir, file);
+        report.event(Event::DeletedFile { path });
+        files += 1;
+        bytes += size;
+    };
     for path in delete {
-        if let Some(size) = remove_file(&disk_path(dir, path))? {
-            deleted.push((path.clone(), size));
+        let file = disk_path(dir, path);
+        if let Some(size) = remove_file(&file)? {
+            deleted(path, &file, size);
         }
     }
     for path in known {
         let tmp = tmp_path(&disk_path(dir, path));
         if let Some(size) = remove_file(&tmp)? {
-            deleted.push((format!("{path}.tmp"), size));
+            deleted(&format!("{path}.tmp"), &tmp, size);
         }
     }
-    for (path, _) in &deleted {
-        remove_empty_folders(dir, &disk_path(dir, path));
-    }
-    if !deleted.is_empty() {
-        for (path, _) in &deleted {
-            report.event(Event::DeletedFile { path });
-        }
-        report.event(Event::Deleted {
-            files: deleted.len(),
-            bytes: deleted.iter().map(|(_, size)| size).sum(),
-        });
+    if files > 0 {
+        report.event(Event::Deleted { files, bytes });
     }
     Ok(())
 }
