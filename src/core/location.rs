@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(dir(None, Server::JP), (cwd.join("Arknights_JP"), None));
 
         // A complete install wins over an incomplete one, wherever it is.
-        let complete = || Some(State::Complete(Installed::from(&game)));
+        let complete = || Some(State::Complete(Installed::from(test_game())));
         metadata::write_config(&cwd, Server::EN, &game).unwrap();
         assert_eq!(dir(None, en), (cwd.clone(), complete()));
         // With two complete ones, the first in candidate order, with a warning.
@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(wrong_tag(None).as_deref(), Some("Arknights_JP"));
         // Metadata of another server counts even next to an install of this one.
         metadata::write_config(&dir, Server::EN, &game).unwrap();
-        let complete = || Some(State::Complete(Installed::from(&game)));
+        let complete = || Some(State::Complete(Installed::from(test_game())));
         assert_eq!(wrong_tag(complete()).as_deref(), Some("Arknights_JP"));
         metadata::write_manifest(&dir, Server::EN, &game, &[]).unwrap();
         check(complete()).unwrap();

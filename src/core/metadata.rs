@@ -187,12 +187,12 @@ fn version_cmp(a: &str, b: &str) -> Ordering {
 }
 
 /// What's installed once an install or update to `game` is done.
-impl From<&GameConfig> for Installed {
-    fn from(game: &GameConfig) -> Self {
+impl From<GameConfig> for Installed {
+    fn from(game: GameConfig) -> Self {
         Installed {
-            version: game.game_latest_version.clone(),
-            exe: game.game_start_exe_name.clone(),
-            params: game.game_start_params.clone(),
+            version: game.game_latest_version,
+            exe: game.game_start_exe_name,
+            params: game.game_start_params,
         }
     }
 }
@@ -331,6 +331,8 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::core::test_util::test_game;
+
     #[test]
     fn versions() {
         use Ordering::*;
@@ -347,7 +349,7 @@ mod tests {
     fn matches_official_files() {
         let dir = std::env::temp_dir().join(format!("lancet-metadata-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let game = crate::core::test_util::test_game();
+        let game = test_game();
         let files = [FileEntry {
             path: "//Arknights.exe".into(),
             hash: "7513237676524996302".into(),
@@ -401,7 +403,7 @@ mod tests {
             params: vec![],
         };
         // What's written is also what an install or update reports without reading it back.
-        assert_eq!(installed, Installed::from(&game));
+        assert_eq!(installed, Installed::from(test_game()));
         assert_eq!(state(&dir, Server::EN), Some(State::Complete(installed)));
         assert_eq!(state(&dir, Server::JP), None);
 

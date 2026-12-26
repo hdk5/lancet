@@ -198,7 +198,7 @@ fn install_or_update(
         }),
     }
     update(api, &game, lock, full, report)?;
-    Ok(Installed::from(&game))
+    Ok(Installed::from(game))
 }
 
 /// Installs the latest version into the folder of `lock`, or updates the install there.
@@ -510,7 +510,7 @@ mod tests {
         let find = || find_target(&options, &Recorder::default()).unwrap();
         assert_eq!(find().folder.state, None);
         metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
-        let installed = Installed::from(&test_game());
+        let installed = Installed::from(test_game());
         assert_eq!(find().folder.installed(), Some(&installed));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -591,7 +591,7 @@ mod tests {
             "old file, its .tmp and its folder deleted"
         );
         // The metadata is the official launcher's.
-        let complete = || Some(State::Complete(Installed::from(&game)));
+        let complete = || Some(State::Complete(Installed::from(test_game())));
         assert_eq!(metadata::state(&dir, Server::EN), complete());
         assert_eq!(
             metadata::manifest_header(&dir),
