@@ -20,15 +20,38 @@ use crate::core::server::Server;
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const CONFIG_FILE: &str = "game-launcher-config.json";
 
-/// `manifest.json`, as written. Fields in the order the official launcher writes them: `vc`
-/// depends on it.
+/// Fields as written to a file, followed by the `vc` that covers them. It depends on their order,
+/// which is the one the official launcher writes them in.
+#[derive(Serialize)]
+struct WithVc<T> {
+    #[serde(flatten)]
+    fields: T,
+    vc: String,
+}
+
+impl<T: Serialize> WithVc<T> {
+    fn new(fields: T) -> Self {
+        WithVc {
+            vc: vc_of(&fields),
+            fields,
+        }
+    }
+}
+
+/// `manifest.json`, as written. Its `vc` doesn't cover the files.
 #[derive(Serialize)]
 struct Manifest<'a> {
+    #[serde(flatten)]
+    info: WithVc<ManifestInfo<'a>>,
+    files: Vec<WithVc<ManifestEntry>>,
+}
+
+/// What `manifest.json` has besides the files.
+#[derive(Serialize)]
+struct ManifestInfo<'a> {
     name: &'a str,
     version: &'a str,
     basis: &'a str,
-    vc: String,
-    files: Vec<ManifestEntry>,
 }
 
 /// One file of `manifest.json`.
@@ -37,8 +60,6 @@ struct ManifestEntry {
     path: String,
     hash: String,
     size: String,
-    #[serde(default)]
-    vc: String,
 }
 
 /// `game-launcher-config.json`.
@@ -50,8 +71,6 @@ struct Config {
     version: String,
     #[serde(rename = "gameUninstallScript")]
     game_uninstall_script: String,
-    #[serde(default)]
-    vc: String,
 }
 
 /// `manifest.json`: version info plus the server's file list as received, duplicates included.
@@ -64,38 +83,31 @@ pub fn write_manifest(
     let files = files
         .iter()
         .map(|f| {
-            let mut entry = ManifestEntry {
+            WithVc::new(ManifestEntry {
                 path: f.path.clone(),
                 hash: f.hash.clone(),
                 size: f.size.clone(),
-                vc: String::new(),
-            };
-            entry.vc = vc_of(&entry, &[]);
-            entry
+            })
         })
         .collect();
-    let mut manifest = Manifest {
+    let info = WithVc::new(ManifestInfo {
         name: server.tag,
         version: &game.game_latest_version,
         basis: &game.game_latest_file_path,
-        vc: String::new(),
-        files,
-    };
-    manifest.vc = vc_of(&manifest, &["files"]);
+    });
+    let manifest = Manifest { info, files };
     write_json(&dir.join(MANIFEST_FILE), &manifest)
 }
 
 /// `game-launcher-config.json`: what to start and which version is installed.
 pub fn write_config(dir: &Path, server: &Server, game: &GameConfig) -> Result<(), FileError> {
-    let mut config = Config {
+    let config = WithVc::new(Config {
         tag: server.tag.into(),
         name: game.game_start_exe_name.clone(),
         params: game.game_start_params.clone(),
         version: game.game_latest_version.clone(),
         game_uninstall_script: game.game_uninstall_script.clone(),
-        vc: String::new(),
-    };
-    config.vc = vc_of(&config, &[]);
+    });
     write_json(&dir.join(CONFIG_FILE), &config)
 }
 
@@ -251,9 +263,9 @@ fn vc_of_object(object: &Map<String, Value>, skip: &[&str]) -> String {
 }
 
 /// The `vc` of a struct about to be written: its fields in declaration order.
-fn vc_of(value: &impl Serialize, skip: &[&str]) -> String {
+fn vc_of(value: &impl Serialize) -> String {
     match serde_json::to_value(value) {
-        Ok(Value::Object(object)) => vc_of_object(&object, skip),
+        Ok(Value::Object(object)) => vc_of_object(&object, &[]),
         _ => unreachable!("metadata structs serialize to objects"),
     }
 }
