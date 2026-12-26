@@ -2,7 +2,7 @@
 //! them to show, and how.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::core::api::{FeedError, RequestError};
@@ -22,7 +22,7 @@ pub enum Event<'a> {
     /// Several complete installs of `server` were found; the first one is used.
     SeveralInstalls {
         server: &'a Server,
-        dirs: &'a [PathBuf],
+        dirs: &'a [&'a Path],
     },
 
     /// The official launcher's version, sent in requests, was read from its feed at `url`.

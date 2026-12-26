@@ -136,10 +136,10 @@ pub fn install_folder(
     report: &dyn Report,
 ) -> Folder {
     let installs = find_installs(path, cwd, server);
-    let complete: Vec<PathBuf> = installs
+    let complete: Vec<&Path> = installs
         .iter()
         .filter(|i| i.is_complete())
-        .map(|i| i.dir.clone())
+        .map(|i| i.dir.as_path())
         .collect();
     if complete.len() > 1 {
         report.event(Event::SeveralInstalls {
