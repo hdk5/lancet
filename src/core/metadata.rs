@@ -135,16 +135,20 @@ pub fn state(dir: &Path, server: &Server) -> Option<State> {
 /// Every game tag the metadata in `dir` names, read even when a `vc` is bad: the config's
 /// `tag` and the `name` in `manifest.json`. As text, since it may be one lancet doesn't know.
 pub fn tags_named(dir: &Path) -> Vec<String> {
-    let mut tags = Vec::new();
-    for (file, key) in [(CONFIG_FILE, "tag"), (MANIFEST_FILE, "name")] {
-        let tag = read_object(&dir.join(file)).and_then(|mut object| match object.remove(key) {
-            Some(Value::String(tag)) if !tag.is_empty() => Some(tag),
-            _ => None,
-        });
-        if let Some(tag) = tag.filter(|t| !tags.contains(t)) {
-            tags.push(tag);
-        }
+    // Only what's needed: the file list in manifest.json is long.
+    #[derive(Deserialize)]
+    struct ConfigTag {
+        tag: String,
     }
+    #[derive(Deserialize)]
+    struct ManifestName {
+        name: String,
+    }
+    let config = read_json(&dir.join(CONFIG_FILE)).map(|c: ConfigTag| c.tag);
+    let manifest = read_json(&dir.join(MANIFEST_FILE)).map(|m: ManifestName| m.name);
+    let mut tags: Vec<String> = config.into_iter().chain(manifest).collect();
+    tags.retain(|tag| !tag.is_empty());
+    tags.dedup();
     tags
 }
 
