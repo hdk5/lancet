@@ -243,8 +243,14 @@ pub fn old_files(dir: &Path) -> Vec<FileEntry> {
 /// `base64(md5(Object.values(obj).join(";")))`, in the object's own key order, with values
 /// turned into text as JavaScript's `join` does.
 fn vc_of_object(object: &Map<String, Value>) -> String {
-    let values: Vec<String> = object.values().map(join_text).collect();
-    base64::engine::general_purpose::STANDARD.encode(Md5::digest(values.join(";")))
+    let mut md5 = Md5::new();
+    for (i, value) in object.values().enumerate() {
+        if i > 0 {
+            md5.update(b";");
+        }
+        hash_text(&mut md5, value);
+    }
+    base64::engine::general_purpose::STANDARD.encode(md5.finalize())
 }
 
 /// The `vc` of a struct about to be written: its fields in declaration order.
@@ -261,20 +267,28 @@ fn check_vc(mut object: Map<String, Value>) -> Option<Map<String, Value>> {
     (vc == vc_of_object(&object)).then_some(object)
 }
 
-/// A value as JavaScript's `Array.prototype.join` turns it into text: `null` becomes `""`,
-/// arrays their elements joined by `,` (nested arrays the same way), objects `[object Object]`.
-fn join_text(value: &Value) -> String {
+/// Hashes a value as the text JavaScript's `Array.prototype.join` turns it into: `null` becomes
+/// `""`, arrays their elements joined by `,` (nested arrays the same way), objects
+/// `[object Object]`.
+fn hash_text(md5: &mut Md5, value: &Value) {
     match value {
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
+        Value::Null => {}
+        Value::Bool(b) => md5.update(b.to_string()),
         Value::Number(n) => match n.as_f64() {
             // JavaScript has no integer type: 1.0 is written 1.
-            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
-            _ => n.to_string(),
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => md5.update(format!("{f:.0}")),
+            _ => md5.update(n.to_string()),
         },
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items.iter().map(join_text).collect::<Vec<_>>().join(","),
-        Value::Object(_) => "[object Object]".into(),
+        Value::String(s) => md5.update(s),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    md5.update(b",");
+                }
+                hash_text(md5, item);
+            }
+        }
+        Value::Object(_) => md5.update(b"[object Object]"),
     }
 }
 
