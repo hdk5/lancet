@@ -27,8 +27,8 @@ pub fn replace_files(dir: &Path, files: &[&GameFile]) -> Result<(), FileError> {
 /// Reports each path as it's deleted, then how many files and bytes.
 pub fn delete_files(
     dir: &Path,
-    delete: &[String],
-    known: &[String],
+    delete: &[&str],
+    known: &[&str],
     report: &dyn Report,
 ) -> Result<(), FileError> {
     let (mut files, mut bytes) = (0, 0);
@@ -92,8 +92,8 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(dir.join("c/x"), permissions).unwrap();
 
-        let delete = ["a/b/x", "c/x", "not/there"].map(String::from);
-        let known = ["c/new", "c/keep"].map(String::from);
+        let delete = ["a/b/x", "c/x", "not/there"];
+        let known = ["c/new", "c/keep"];
         delete_files(&dir, &delete, &known, &Recorder::default()).unwrap();
         assert!(!dir.join("a").exists(), "emptied folders deleted");
         assert!(!dir.join("c/x").exists(), "read-only file deleted");

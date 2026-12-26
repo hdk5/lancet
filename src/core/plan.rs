@@ -1,6 +1,6 @@
 //! The game's file list, and what an install or update downloads and deletes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
@@ -166,39 +166,32 @@ fn bad_segment(segment: &str) -> Option<PathProblem> {
 pub struct Plan<'a> {
     pub download: Vec<&'a GameFile>,
     /// Paths as in [`GameFile`].
-    pub delete: Vec<String>,
+    pub delete: Vec<&'a str>,
     /// Every path in the old and new file lists, whose leftover `.tmp` files are deleted.
-    pub known: Vec<String>,
+    pub known: Vec<&'a str>,
 }
 
 /// Compares the new file list with the old one: download files that are new,
 /// changed, missing or the wrong size; delete files that are gone. A file whose name only changed
 /// case is the same file, and keeps the name it has on disk.
-pub fn plan<'a>(files: &'a [GameFile], old: &[GameFile], dir: &Path) -> Plan<'a> {
-    let old: HashMap<String, (String, u64)> = old
-        .iter()
-        .map(|f| (file_key(&f.path), (f.path.clone(), f.hash)))
-        .collect();
+pub fn plan<'a>(files: &'a [GameFile], old: &'a [GameFile], dir: &Path) -> Plan<'a> {
+    let mut old: HashMap<String, &GameFile> = old.iter().map(|f| (file_key(&f.path), f)).collect();
     let mut download = Vec::new();
     for file in files {
         let unchanged = old
-            .get(&file_key(&file.path))
-            .is_some_and(|(_, hash)| *hash == file.hash);
+            .remove(&file_key(&file.path))
+            .is_some_and(|old| old.hash == file.hash);
         if !(unchanged && size_ok(dir, file)) {
             download.push(file);
         }
     }
-    let new: HashSet<String> = files.iter().map(|f| file_key(&f.path)).collect();
-    let mut delete: Vec<String> = old
-        .iter()
-        .filter(|(key, _)| !new.contains(*key))
-        .map(|(_, (path, _))| path.clone())
-        .collect();
+    // The files of the new list were taken out above.
+    let mut delete: Vec<&str> = old.into_values().map(|f| f.path.as_str()).collect();
     delete.sort();
     let known = files
         .iter()
-        .map(|f| f.path.clone())
-        .chain(delete.iter().cloned())
+        .map(|f| f.path.as_str())
+        .chain(delete.iter().copied())
         .collect();
     Plan {
         download,
