@@ -1,6 +1,7 @@
 //! The game's file list, and what an install or update downloads and deletes.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::num::ParseIntError;
 use std::path::{Path, PathBuf};
@@ -96,15 +97,17 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError>
         let path = normalize_path(&e.path).map_err(|p| bad(EntryProblem::Path(p)))?;
         let hash = e.hash.parse().map_err(|e| bad(EntryProblem::Hash(e)))?;
         let size = e.size.parse().map_err(|e| bad(EntryProblem::Size(e)))?;
-        match seen.get(&file_key(&path)) {
-            Some(&i) if (files[i].hash, files[i].size) == (hash, size) => {}
-            Some(&i) => {
-                return Err(bad(EntryProblem::Conflict {
-                    first: files[i].path.clone(),
-                }));
+        match seen.entry(file_key(&path)) {
+            Entry::Occupied(same) => {
+                let first = &files[*same.get()];
+                if (first.hash, first.size) != (hash, size) {
+                    return Err(bad(EntryProblem::Conflict {
+                        first: first.path.clone(),
+                    }));
+                }
             }
-            None => {
-                seen.insert(file_key(&path), files.len());
+            Entry::Vacant(new) => {
+                new.insert(files.len());
                 files.push(GameFile { path, hash, size });
             }
         }
