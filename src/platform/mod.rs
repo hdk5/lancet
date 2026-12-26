@@ -26,9 +26,10 @@ pub use os::{
 /// name doesn't count, as for Windows and Wine.
 pub fn is_running(exe: &Path) -> bool {
     let resolve = |path: &Path| {
-        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase());
-        (path.parent().map(Path::to_path_buf), name)
+        path.pop();
+        (path, name)
     };
     let exe = resolve(exe);
     os::running_exes()
