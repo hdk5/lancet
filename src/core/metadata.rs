@@ -196,10 +196,7 @@ impl From<&GameConfig> for Installed {
 /// The install in `dir`, if it holds a complete install of `server`: a
 /// `game-launcher-config.json` with its tag and a valid `vc`.
 fn installed(dir: &Path, server: &Server) -> Option<Installed> {
-    let object = read_object(&dir.join(CONFIG_FILE))?;
-    if !vc_ok(&object, &[]) {
-        return None;
-    }
+    let object = check_vc(read_object(&dir.join(CONFIG_FILE))?)?;
     let config: Config = serde_json::from_value(Value::Object(object)).ok()?;
     (config.tag == server.tag).then_some(Installed {
         version: config.version,
@@ -218,11 +215,10 @@ pub struct ManifestHeader {
 
 /// The header of the local `manifest.json`, if its `vc` is valid.
 pub fn manifest_header(dir: &Path) -> Option<ManifestHeader> {
-    let manifest = read_object(&dir.join(MANIFEST_FILE))?;
-    if !vc_ok(&manifest, &["files"]) {
-        return None;
-    }
-    serde_json::from_value(Value::Object(manifest)).ok()
+    let mut manifest = read_object(&dir.join(MANIFEST_FILE))?;
+    // The vc doesn't cover the files. Not `remove`, which would change the order of the other keys.
+    manifest.shift_remove("files");
+    serde_json::from_value(Value::Object(check_vc(manifest)?)).ok()
 }
 
 /// The file list of the local `manifest.json`: the entries with a valid `vc`, even if the
@@ -237,8 +233,8 @@ pub fn old_files(dir: &Path) -> Vec<FileEntry> {
     files
         .into_iter()
         .filter_map(|entry| match entry {
-            Value::Object(entry) if vc_ok(&entry, &[]) => {
-                serde_json::from_value::<ManifestEntry>(Value::Object(entry)).ok()
+            Value::Object(entry) => {
+                serde_json::from_value::<ManifestEntry>(Value::Object(check_vc(entry)?)).ok()
             }
             _ => None,
         })
@@ -251,31 +247,25 @@ pub fn old_files(dir: &Path) -> Vec<FileEntry> {
 }
 
 /// The official launcher's `vc` checksum:
-/// `base64(md5(Object.values(obj).join(";")))`, over every key but `vc` and `skip`, in the
-/// object's own key order, with values turned into text as JavaScript's `join` does.
-fn vc_of_object(object: &Map<String, Value>, skip: &[&str]) -> String {
-    let values: Vec<String> = object
-        .iter()
-        .filter(|(key, _)| *key != "vc" && !skip.contains(&key.as_str()))
-        .map(|(_, value)| join_text(value))
-        .collect();
+/// `base64(md5(Object.values(obj).join(";")))`, in the object's own key order, with values
+/// turned into text as JavaScript's `join` does.
+fn vc_of_object(object: &Map<String, Value>) -> String {
+    let values: Vec<String> = object.values().map(join_text).collect();
     base64::engine::general_purpose::STANDARD.encode(Md5::digest(values.join(";")))
 }
 
 /// The `vc` of a struct about to be written: its fields in declaration order.
 fn vc_of(value: &impl Serialize) -> String {
     match serde_json::to_value(value) {
-        Ok(Value::Object(object)) => vc_of_object(&object, &[]),
+        Ok(Value::Object(object)) => vc_of_object(&object),
         _ => unreachable!("metadata structs serialize to objects"),
     }
 }
 
-/// Whether an object read from a file has a `vc` matching its other values.
-fn vc_ok(object: &Map<String, Value>, skip: &[&str]) -> bool {
-    object
-        .get("vc")
-        .and_then(Value::as_str)
-        .is_some_and(|vc| vc == vc_of_object(object, skip))
+/// An object read from a file, without its `vc`, if that matches the other values.
+fn check_vc(mut object: Map<String, Value>) -> Option<Map<String, Value>> {
+    let vc = object.shift_remove("vc")?;
+    (vc == vc_of_object(&object)).then_some(object)
 }
 
 /// A value as JavaScript's `Array.prototype.join` turns it into text: `null` becomes `""`,
@@ -427,7 +417,7 @@ mod tests {
         let Value::Object(mut object) = object else {
             unreachable!()
         };
-        let vc = vc_of_object(&object, &[]);
+        let vc = vc_of_object(&object);
         object.insert("vc".into(), vc.into());
         Value::Object(object)
     }
@@ -440,7 +430,7 @@ mod tests {
         };
         let expected = base64::engine::general_purpose::STANDARD
             .encode(Md5::digest(";1,,2,x;true;5;[object Object]"));
-        assert_eq!(vc_of_object(&object, &[]), expected);
+        assert_eq!(vc_of_object(&object), expected);
     }
 
     #[test]
