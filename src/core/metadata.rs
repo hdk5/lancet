@@ -43,7 +43,7 @@ impl<T: Serialize> WithVc<T> {
 struct Manifest<'a> {
     #[serde(flatten)]
     info: WithVc<ManifestInfo<'a>>,
-    files: Vec<WithVc<ManifestEntry>>,
+    files: Vec<WithVc<ManifestEntry<'a>>>,
 }
 
 /// What `manifest.json` has besides the files.
@@ -54,12 +54,12 @@ struct ManifestInfo<'a> {
     basis: &'a str,
 }
 
-/// One file of `manifest.json`.
-#[derive(Serialize, Deserialize)]
-struct ManifestEntry {
-    path: String,
-    hash: String,
-    size: String,
+/// One file of `manifest.json`, as written.
+#[derive(Serialize)]
+struct ManifestEntry<'a> {
+    path: &'a str,
+    hash: &'a str,
+    size: &'a str,
 }
 
 /// `game-launcher-config.json`.
@@ -84,9 +84,9 @@ pub fn write_manifest(
         .iter()
         .map(|f| {
             WithVc::new(ManifestEntry {
-                path: f.path.clone(),
-                hash: f.hash.clone(),
-                size: f.size.clone(),
+                path: &f.path,
+                hash: &f.hash,
+                size: &f.size,
             })
         })
         .collect();
@@ -233,15 +233,8 @@ pub fn old_files(dir: &Path) -> Vec<FileEntry> {
     files
         .into_iter()
         .filter_map(|entry| match entry {
-            Value::Object(entry) => {
-                serde_json::from_value::<ManifestEntry>(Value::Object(check_vc(entry)?)).ok()
-            }
+            Value::Object(entry) => serde_json::from_value(Value::Object(check_vc(entry)?)).ok(),
             _ => None,
-        })
-        .map(|e| FileEntry {
-            path: e.path,
-            hash: e.hash,
-            size: e.size,
         })
         .collect()
 }
