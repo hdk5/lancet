@@ -1,0 +1,14 @@
+# Puts "Arknights" in the application menu. Save it as
+# ~/.local/share/applications/arknights.desktop and change the path in Exec
+# to one of the scripts in this folder, saved next to lancet in the game's folder.
+#
+# There's no shell here, so the path must be absolute: ~ and $HOME don't work.
+# To start lancet launch itself instead of a script, also add Path=, the game's
+# folder, and write each % in its --commandline as %%.
+
+[Desktop Entry]
+Type=Application
+Name=Arknights
+Exec=/home/you/Games/Arknights/arknights-ge-proton.sh
+Terminal=true
+Categories=Game;

@@ -13,7 +13,7 @@ use indicatif::BinaryBytes;
 use crate::core::{
     CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FeedError,
     FileAction, FileError, FileList, FileListError, MANIFEST_FILE, PathProblem, ReplyProblem,
-    RequestError, Server, ServerSource, State, Target, quote_word,
+    RequestError, Server, ServerSource, Target, quote_word,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -72,21 +72,32 @@ pub fn event(event: &Event) -> Message {
     use Message::*;
     let status = |label, value| Status(vec![line(label, value)]);
     match event {
-        Event::Chosen { target, new_folder } => {
+        Event::Found { target } => Status(vec![server(target.server), location(&target.dir)]),
+        Event::Initialized {
+            server: new,
+            source,
+            dir,
+            new_folder,
+        } => {
             let location = match new_folder {
-                true => location(target).with_note("new folder"),
-                false => location(target),
+                true => location(dir).with_note("new folder"),
+                false => location(dir),
             };
-            Status(vec![server(target), location])
+            Status(vec![
+                server(new).with_note(server_source(source)),
+                location,
+                line("Initialized", new.tag),
+                line(
+                    "Next",
+                    "`lancet launch` to download and start the game, `lancet update` to only download it",
+                ),
+            ])
         }
-        Event::SeveralInstalls { server, dirs } => {
-            let dirs: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
-            Warning(format!(
-                "several complete {} installs found: {}; using the first",
-                server.tag,
-                dirs.join(", ")
-            ))
-        }
+        Event::AlreadyInitialized { target } => Status(vec![
+            server(target.server),
+            location(&target.dir),
+            line("Unchanged", target.server.tag).with_note("already initialized"),
+        ]),
 
         Event::LauncherVersion { version, url } => Detail(line(
             "Launcher",
@@ -131,9 +142,6 @@ pub fn event(event: &Event) -> Message {
         Event::Updating { server, from, to } => {
             status("Updating", format!("{} {from} -> {to}", server.tag))
         }
-        Event::Resuming { server } => Status(vec![
-            line("Completing", server.tag).with_note("unfinished or damaged install"),
-        ]),
         Event::Installing { server, version } => {
             status("Installing", format!("{} {version}", server.tag))
         }
@@ -217,13 +225,13 @@ pub fn event(event: &Event) -> Message {
     }
 }
 
-fn server(target: &Target) -> Line {
-    line("Server", target.server.name).with_note(server_source(&target.source))
+fn server(server: &Server) -> Line {
+    line("Server", server.name)
 }
 
 /// The install folder.
-fn location(target: &Target) -> Line {
-    line("Location", target.folder.dir.display().to_string())
+fn location(dir: &Path) -> Line {
+    line("Location", dir.display().to_string())
 }
 
 /// How many files of a download are done, for the progress line.
@@ -273,22 +281,31 @@ pub fn error(e: &Error) -> String {
                 }
             }
         }
-        Error::NotInstalled { server, dir } => format!(
-            "no {} install in {}; run `lancet install`, or give its folder with --path",
-            server.tag,
+        Error::NotInstalled { dir } => format!(
+            "no Arknights install in {}; run `lancet init` to start one there, or give the \
+             folder of an install with --path",
             dir.display()
         ),
         Error::WrongServer {
             dir,
-            tag,
-            server,
-            server_source,
-            ..
-        } => wrong_server(dir, tag, server, server_source),
-        Error::FolderInUse { server, dir } => format!(
-            "{} holds other files and no {} install; choose another folder with --path",
+            installed,
+            given,
+        } => format!(
+            "{} holds another server's install ({}), but --server is {}; choose another folder \
+             with --path, or empty this one first",
             dir.display(),
-            server.tag
+            installed.name,
+            given.name
+        ),
+        Error::UnclearServer { dir, tags } => format!(
+            "can't tell which server's install is in {}: its metadata says {}",
+            dir.display(),
+            tags.join(", ")
+        ),
+        Error::FolderInUse { dir } => format!(
+            "{} holds other files and no Arknights install; choose an empty or new folder with \
+             --path",
+            dir.display()
         ),
         Error::Locked { dir } => {
             format!("Another lancet is already working on {}.", dir.display())
@@ -306,7 +323,7 @@ pub fn error(e: &Error) -> String {
         Error::AlreadyRunning => "The game is already running.".into(),
         Error::GameRunning => "The game is running; close it first.".into(),
         Error::DamagedOffline(damage) => format!(
-            "{}; run `lancet launch` without --offline to repair the install",
+            "{}; run `lancet launch` without --offline to complete or repair the install",
             damage_text(*damage)
         ),
         Error::DamagedNoServer(damage) => format!(
@@ -359,18 +376,10 @@ pub fn error(e: &Error) -> String {
     }
 }
 
-/// Why the server was chosen, for the parentheses after its name.
+/// Why the server of a new install was chosen, for the parentheses after its name.
 fn server_source(source: &ServerSource) -> String {
     match source {
         ServerSource::Given => "from --server".into(),
-        ServerSource::Install => "install found".into(),
-        ServerSource::SeveralInstalls(servers) => {
-            let names: Vec<&str> = servers.iter().map(|s| s.name).collect();
-            format!(
-                "installs found for {}; choose another with --server",
-                names.join(", ")
-            )
-        }
         ServerSource::Locale(locale) => format!("from locale {locale}"),
         ServerSource::Default => "default".into(),
     }
@@ -378,13 +387,16 @@ fn server_source(source: &ServerSource) -> String {
 
 /// The part of the status that needs no server.
 pub fn status(target: &Target) -> Vec<Line> {
-    let location = location(target);
-    let (location, installed) = match &target.folder.state {
-        Some(State::Complete(installed)) => (location, installed.version.as_str()),
-        Some(State::Incomplete) => (location.with_note("incomplete"), "-"),
-        None => (location.with_note("new install"), "-"),
+    let location = location(&target.dir);
+    let (location, installed) = match &target.installed {
+        Some(installed) => (location, installed.version.as_str()),
+        None => (location.with_note("incomplete"), "-"),
     };
-    vec![server(target), location, line("Installed", installed)]
+    vec![
+        server(target.server),
+        location,
+        line("Installed", installed),
+    ]
 }
 
 /// The latest version, for the status.
@@ -398,7 +410,7 @@ pub fn status_no_latest(e: &Error) -> Line {
     line("Latest", format!("couldn't check: {}", error(e)))
 }
 
-/// What an install or update would download, for the status.
+/// What an update would download, for the status.
 pub fn status_download(size: &DownloadSize) -> Line {
     line("Download", download_size(size))
 }
@@ -436,17 +448,6 @@ fn damage_text(damage: Damage) -> String {
         Damage::Manifest => format!("{MANIFEST_FILE} is missing or damaged"),
         Damage::Files(n) => format!("missing or wrong-size files: {n}"),
     }
-}
-
-/// `tag` is the game tag in the folder's metadata; one lancet doesn't know is named as it is.
-fn wrong_server(dir: &Path, tag: &str, server: &Server, source: &ServerSource) -> String {
-    let found = Server::from_tag(tag).map_or(tag, |s| s.name);
-    format!(
-        "{} holds another server's install ({found}), but the server is {} ({})",
-        dir.display(),
-        server.name,
-        server_source(source)
-    )
 }
 
 /// The path of one of the game's files, with the system's separator.
@@ -575,7 +576,7 @@ mod tests {
 
     use ureq::http::StatusCode;
 
-    use crate::core::{FailedDownload, Folder, FolderSource, Installed, split_words};
+    use crate::core::{FailedDownload, Installed, split_words};
 
     #[test]
     fn plain_progress() {
@@ -620,55 +621,39 @@ mod tests {
     }
 
     #[test]
-    fn chosen_server_and_folder() {
-        let chosen = |source: ServerSource, new_folder| {
-            let folder = Folder {
-                dir: "games".into(),
-                source: FolderSource::Default,
-                state: None,
-            };
-            let target = Target {
+    fn new_installs() {
+        let started = |source, new_folder| {
+            let message = event(&Event::Initialized {
                 server: Server::JP,
-                source,
-                folder,
-            };
-            event(&Event::Chosen {
-                target: &target,
+                source: &source,
+                dir: Path::new("games"),
                 new_folder,
-            })
+            });
+            match message {
+                Message::Status(lines) => <[Line; 4]>::try_from(lines).unwrap(),
+                _ => panic!("not shown"),
+            }
         };
-        assert_eq!(
-            chosen(ServerSource::Locale("ja-JP".into()), true),
-            Message::Status(vec![
-                line("Server", "JP").with_note("from locale ja-JP"),
-                line("Location", "games").with_note("new folder")
-            ])
-        );
-        let several = ServerSource::SeveralInstalls(vec![Server::JP, Server::KR]);
-        assert_eq!(
-            chosen(several, false),
-            Message::Status(vec![
-                line("Server", "JP")
-                    .with_note("installs found for JP, KR; choose another with --server"),
-                line("Location", "games")
-            ])
-        );
+        let [server, location, initialized, _] =
+            started(ServerSource::Locale("ja-JP".into()), true);
+        assert_eq!(server, line("Server", "JP").with_note("from locale ja-JP"));
+        assert_eq!(location, line("Location", "games").with_note("new folder"));
+        assert_eq!(initialized, line("Initialized", "Arknights_JP"));
+        let [server, location, ..] = started(ServerSource::Given, false);
+        assert_eq!(server, line("Server", "JP").with_note("from --server"));
+        assert_eq!(location, line("Location", "games"));
     }
 
     #[test]
     fn status_lines() {
-        let shown = |state| {
+        let shown = |installed| {
             let lines = status(&Target {
+                dir: "games".into(),
                 server: Server::KR,
-                source: ServerSource::Given,
-                folder: Folder {
-                    dir: "games".into(),
-                    source: FolderSource::Given,
-                    state,
-                },
+                installed,
             });
             let [server, location, installed] = lines.try_into().unwrap();
-            assert_eq!(server, line("Server", "KR").with_note("from --server"));
+            assert_eq!(server, line("Server", "KR"));
             (location, installed)
         };
         let location = || line("Location", "games");
@@ -679,16 +664,12 @@ mod tests {
             params: vec![],
         };
         assert_eq!(
-            shown(Some(State::Complete(installed))),
+            shown(Some(installed)),
             (location(), line("Installed", "43.0.0"))
         );
         assert_eq!(
-            shown(Some(State::Incomplete)),
-            (location().with_note("incomplete"), not_installed())
-        );
-        assert_eq!(
             shown(None),
-            (location().with_note("new install"), not_installed())
+            (location().with_note("incomplete"), not_installed())
         );
         assert_eq!(
             status_latest("43.0.0", true),
@@ -722,22 +703,23 @@ mod tests {
     }
 
     #[test]
-    fn wrong_servers() {
-        let text = |tag: &str| {
+    fn folders_that_cant_be_used() {
+        assert_eq!(
             error(&Error::WrongServer {
                 dir: "x".into(),
-                tag: tag.into(),
-                server: Server::KR,
-                server_source: ServerSource::Given,
-                folder_source: FolderSource::Given,
-            })
-        };
-        assert_eq!(
-            text("Arknights_JP"),
-            "x holds another server's install (JP), but the server is KR (from --server)"
+                installed: Server::JP,
+                given: Server::KR,
+            }),
+            "x holds another server's install (JP), but --server is KR; \
+             choose another folder with --path, or empty this one first"
         );
-        // An unknown tag is named as it is.
-        assert!(text("Arknights_CN").contains("install (Arknights_CN), but"));
+        assert_eq!(
+            error(&Error::UnclearServer {
+                dir: "x".into(),
+                tags: vec!["Arknights_EN".into(), "Arknights_JP".into()],
+            }),
+            "can't tell which server's install is in x: its metadata says Arknights_EN, Arknights_JP"
+        );
     }
 
     #[test]

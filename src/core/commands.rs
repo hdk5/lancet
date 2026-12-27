@@ -1,4 +1,5 @@
-//! What lancet does: installing, updating, verifying and starting the game, and its status.
+//! What lancet does: starting a new install, updating, verifying and starting the game, and its
+//! status.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,9 +9,9 @@ use crate::core::commit::{delete_files, replace_files};
 use crate::core::download::download_all;
 use crate::core::error::{Error, FileAction, FileList, Result, file_error};
 use crate::core::launch::{Launch, check_commandline, game_running, launch};
-use crate::core::location::{Folder, ServerSource, check_folder, choose_server, install_folder};
+use crate::core::location::{Target, check_new_folder, choose_server, find_install};
 use crate::core::lock::InstallLock;
-use crate::core::metadata::{self, Installed, ManifestHeader, State};
+use crate::core::metadata::{self, Installed, ManifestHeader};
 use crate::core::plan::{
     Damage, GameFile, Plan, damaged, download_size, game_files, plan, size_ok,
 };
@@ -18,143 +19,144 @@ use crate::core::report::{DownloadSize, Event, Report};
 use crate::core::server::Server;
 use crate::platform;
 
-/// What to do.
-pub enum Command {
-    /// Install or update as needed, then start the game.
-    Play,
-    /// Install, update, or finish or repair an incomplete install; don't start the game.
-    Install,
-    /// Update an install if needed; don't start the game.
+/// What to do with an install.
+pub enum Command<'a> {
+    /// Download the game if it's not there yet, update it, or finish or repair an incomplete
+    /// install, as needed; don't start the game.
     Update,
-    /// Update if needed, then start the game; never installs.
+    /// Do what `Update` does, then start the game.
     Launch {
         /// Never contact the API: only run the pre-launch check, then start the game.
         offline: bool,
+        how: Launch<'a>,
     },
     /// Check every file's checksum and download damaged ones again.
     Verify,
 }
 
-/// The global options.
-#[derive(Default)]
-pub struct Options {
-    pub server: Option<&'static Server>,
-    pub path: Option<PathBuf>,
-    /// How to start the game, like Steam's launch options.
-    pub commandline: Option<String>,
-    /// Start the game in lancet's terminal and wait for it to exit, instead of detaching it.
-    pub foreground: bool,
-}
-
-/// The install to work on, or where a new one goes.
-pub struct Target {
-    pub server: &'static Server,
-    /// Why the server was chosen.
-    pub source: ServerSource,
-    pub folder: Folder,
-}
-
-/// Chooses the server and the folder, and checks that `options` can be used with them. Makes no
-/// request.
-pub fn find_target(options: &Options, report: &dyn Report) -> Result<Target> {
-    let locale = platform::user_locale();
-    let cwd = std::env::current_dir().map_err(Error::CurrentDir)?;
-    // Resolved against the current directory; on Windows this also removes `.` and `..`.
-    let path = match &options.path {
-        Some(path) => {
-            Some(std::path::absolute(path).map_err(file_error(FileAction::Resolve, path))?)
-        }
-        None => None,
-    };
-    let path = path.as_deref();
-    let (server, source) = choose_server(options.server, path, &cwd, locale.as_deref());
-    let folder = install_folder(path, &cwd, server, report);
-    check_folder(&folder, server, &source)?;
-    if let Some(commandline) = &options.commandline {
-        check_commandline(&folder.dir, commandline)?;
+/// The install folder: `path`, resolved against the current directory, or else the current
+/// directory itself.
+fn install_dir(path: Option<&Path>) -> Result<PathBuf> {
+    match path {
+        // On Windows this also removes `.` and `..`.
+        Some(path) => Ok(std::path::absolute(path).map_err(file_error(FileAction::Resolve, path))?),
+        None => std::env::current_dir().map_err(Error::CurrentDir),
     }
-    Ok(Target {
-        server,
-        source,
-        folder,
-    })
 }
 
-/// Runs a command: chooses the server and the folder, then does what the command says.
-pub fn run(command: Command, options: &Options, report: &dyn Report) -> Result<()> {
-    let target = find_target(options, report)?;
-    let server = target.server;
-    let folder = &target.folder;
-    let dir = &folder.dir;
-    let how = Launch {
-        commandline: options.commandline.as_deref(),
-        foreground: options.foreground,
-    };
-    let start = |game: &Installed| launch(dir, &game.exe, &game.params, how, report);
-    let found = folder.state.is_some();
+/// The install in the folder `path`, or in the current directory. Makes no request.
+pub fn find_target(path: Option<&Path>) -> Result<Target> {
+    let dir = install_dir(path)?;
+    find_install(&dir)?.ok_or(Error::NotInstalled { dir })
+}
 
-    report.event(Event::Chosen {
-        target: &target,
-        new_folder: !dir.exists(),
+/// Starts a new install in the folder `path`, or in the current directory, without downloading
+/// anything or making any request: writes which server it's for, the one `given` as an option or
+/// the one for the user's locale. An install that's already there is left alone, but it must be
+/// of the server given.
+pub fn init(
+    path: Option<&Path>,
+    given: Option<&'static Server>,
+    report: &dyn Report,
+) -> Result<()> {
+    let dir = install_dir(path)?;
+    if let Some(target) = find_install(&dir)? {
+        if let Some(given) = given
+            && given != target.server
+        {
+            return Err(Error::WrongServer {
+                dir,
+                installed: target.server,
+                given,
+            });
+        }
+        report.event(Event::AlreadyInitialized { target: &target });
+        return Ok(());
+    }
+    check_new_folder(&dir)?;
+    let (server, source) = choose_server(given, platform::user_locale());
+    let new_folder = !dir.exists();
+    fs::create_dir_all(&dir).map_err(file_error(FileAction::Create, &dir))?;
+    let _lock = InstallLock::hold(&dir)?;
+    metadata::write_new_manifest(&dir, server)?;
+    report.event(Event::Initialized {
+        server,
+        source: &source,
+        dir: &dir,
+        new_folder,
     });
-    let running = folder
-        .installed()
+    Ok(())
+}
+
+/// Runs a command on the install in the folder `path`, or in the current directory.
+pub fn run(command: Command, path: Option<&Path>, report: &dyn Report) -> Result<()> {
+    let target = find_target(path)?;
+    let (server, dir) = (target.server, &target.dir);
+    if let Command::Launch { how, .. } = &command {
+        check_commandline(dir, how.commandline.unwrap_or_default())?;
+    }
+
+    report.event(Event::Found { target: &target });
+    let running = target
+        .installed
+        .as_ref()
         .is_some_and(|installed| game_running(dir, &installed.exe));
     if running {
         return Err(match command {
-            Command::Play | Command::Launch { .. } => Error::AlreadyRunning,
+            Command::Launch { .. } => Error::AlreadyRunning,
             // They may replace the game's files.
-            Command::Install | Command::Update | Command::Verify => Error::GameRunning,
+            Command::Update | Command::Verify => Error::GameRunning,
         });
     }
-    // Commands that may write lock the install first. A new install's folder is locked once it's
-    // created. The lock is held until this returns, so also while a game in the foreground runs.
-    let mut lock = InstallLock::new(dir);
-    let writes = !matches!(command, Command::Launch { offline: true });
-    if writes && found {
-        lock.hold()?;
-    }
+    // Commands that may write lock the install first. The lock is held until this returns, so also
+    // while a game in the foreground runs.
+    let writes = !matches!(command, Command::Launch { offline: true, .. });
+    let _lock = match writes {
+        true => Some(InstallLock::hold(dir)?),
+        false => None,
+    };
     // Makes the first request, so only after the event above: a slow one doesn't leave the window
     // empty. An offline launch never gets here.
     let connect = || Api::connect(server, report);
-    let mut install =
-        |launching| install_or_update(&connect(), folder, &mut lock, launching, report);
+    let update = |launching| update_if_needed(&connect(), &target, launching, report);
     match command {
-        Command::Play => start(&install(true)?),
-        Command::Install => install(false).map(drop),
-        Command::Update if found => install(false).map(drop),
-        Command::Launch { offline: true } if found => {
-            let damage = match folder.installed() {
-                Some(installed) => match damaged(dir) {
-                    None => return start(installed),
-                    Some(damage) => damage,
-                },
-                None => Damage::Incomplete,
+        Command::Update => update(false).map(drop),
+        Command::Launch { offline, how } => {
+            let game = match offline {
+                true => installed_offline(&target)?,
+                false => update(true)?,
             };
-            Err(Error::DamagedOffline(damage))
+            launch(dir, &game.exe, &game.params, how, report)
         }
-        Command::Launch { offline: false } if found => start(&install(true)?),
-        Command::Verify if found => verify(&connect(), folder, &mut lock, report),
-        Command::Update | Command::Launch { .. } | Command::Verify => Err(Error::NotInstalled {
-            server,
-            dir: dir.clone(),
-        }),
+        Command::Verify => verify(&connect(), &target, report),
     }
 }
 
-/// Installs, updates, or finishes or repairs an incomplete install, as needed,
+/// What's installed, if it passes the pre-launch check: without the server, nothing can be
+/// repaired.
+fn installed_offline(target: &Target) -> Result<Installed> {
+    let damage = match &target.installed {
+        Some(installed) => match damaged(&target.dir) {
+            None => return Ok(installed.clone()),
+            Some(damage) => damage,
+        },
+        None => Damage::Incomplete,
+    };
+    Err(Error::DamagedOffline(damage))
+}
+
+/// Updates the install, or finishes or repairs an incomplete one, as needed,
 /// without asking, and returns what's installed then. With `launching`, the game is
 /// started next: an install that's up to date gets the pre-launch check, and if the server
 /// can't be reached, the install is started as it is.
-fn install_or_update(
+fn update_if_needed(
     api: &Api,
-    folder: &Folder,
-    lock: &mut InstallLock,
+    target: &Target,
     launching: bool,
     report: &dyn Report,
 ) -> Result<Installed> {
-    let (server, dir) = (api.server, &folder.dir);
-    let game = match (api.game_config(), folder.installed()) {
+    let (server, dir) = (api.server, &target.dir);
+    let game = match (api.game_config(), &target.installed) {
         (Ok(game), _) => game,
         (Err(e), Some(installed)) if launching => {
             report.event(Event::NoUpdateCheck(&e));
@@ -166,9 +168,8 @@ fn install_or_update(
         (Err(e), _) => return Err(e),
     };
     let latest = &game.game_latest_version;
-    let mut full = false;
-    match &folder.state {
-        Some(State::Complete(installed)) if installed.is_at_least(latest) => {
+    match &target.installed {
+        Some(installed) if installed.is_at_least(latest) => {
             report.event(Event::UpToDate {
                 server,
                 version: &installed.version,
@@ -182,46 +183,35 @@ fn install_or_update(
             }
         }
         // An interrupted update resumes here too: its config still has the old version.
-        Some(State::Complete(installed)) => report.event(Event::Updating {
+        Some(installed) => report.event(Event::Updating {
             server,
             from: &installed.version,
             to: latest,
         }),
-        // An interrupted new install, or a damaged install.
-        Some(State::Incomplete) => {
-            report.event(Event::Resuming { server });
-            full = true;
-        }
+        // Nothing downloaded yet, not finished, or damaged.
         None => report.event(Event::Installing {
             server,
             version: latest,
         }),
     }
-    update(api, &game, lock, full, report)?;
+    update(api, &game, target, report)?;
     Ok(Installed::from(game))
 }
 
-/// Installs the latest version into the folder of `lock`, or updates the install there.
-/// With `full`, for an incomplete install, every file is planned for download as `verify` does;
-/// the skip rule keeps the ones already correct.
-fn update(
-    api: &Api,
-    game: &GameConfig,
-    lock: &mut InstallLock,
-    full: bool,
-    report: &dyn Report,
-) -> Result<()> {
-    let dir = lock.dir();
+/// Updates the install to the latest version. For an incomplete one, every file is planned for
+/// download as `verify` does; the skip rule keeps the ones already correct.
+fn update(api: &Api, game: &GameConfig, target: &Target, report: &dyn Report) -> Result<()> {
+    let dir = &target.dir;
     let release = api.release(game)?;
     let files = latest_files(&release)?;
     let old = old_list(api, game, &files, dir, report)?;
     let mut plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
-    if full {
+    if target.installed.is_none() {
         plan.download = files.iter().collect();
     }
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
-    apply(api, game, &release, &plan, lock, report)?;
+    apply(api, game, &release, &plan, dir, report)?;
     report.event(Event::Done);
     Ok(())
 }
@@ -339,12 +329,13 @@ fn check_space(size: u64, free: Option<u64>) -> Result<()> {
 /// `lancet verify`: plans every file of the latest version for download. The skip
 /// rule hashes each one and only downloads those that are missing or damaged. An outdated
 /// install is updated on the way, as `update` would, and says so.
-fn verify(api: &Api, folder: &Folder, lock: &mut InstallLock, report: &dyn Report) -> Result<()> {
-    let (server, dir) = (api.server, &folder.dir);
+fn verify(api: &Api, target: &Target, report: &dyn Report) -> Result<()> {
+    let (server, dir) = (api.server, &target.dir);
     let game = api.game_config()?;
     let latest = &game.game_latest_version;
-    let outdated = folder
-        .installed()
+    let outdated = target
+        .installed
+        .as_ref()
         .filter(|installed| !installed.is_at_least(latest));
     let release = api.release(&game)?;
     let files = latest_files(&release)?;
@@ -359,7 +350,7 @@ fn verify(api: &Api, folder: &Folder, lock: &mut InstallLock, report: &dyn Repor
     let likely = likely_downloads(&plan, &old, dir);
     plan.download = files.iter().collect();
     check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
-    let downloaded = apply(api, &game, &release, &plan, lock, report)?;
+    let downloaded = apply(api, &game, &release, &plan, dir, report)?;
     report.event(Event::Verified {
         files: files.len(),
         downloaded,
@@ -373,12 +364,12 @@ impl Target {
     pub fn latest<'a>(&'a self, report: &'a dyn Report) -> Result<Latest<'a>> {
         let api = Api::connect(self.server, report);
         let game = api.game_config()?;
-        let installed = self.folder.installed();
+        let installed = self.installed.as_ref();
         Ok(Latest {
             up_to_date: installed.is_some_and(|i| i.is_at_least(&game.game_latest_version)),
             api,
             game,
-            dir: &self.folder.dir,
+            dir: &self.dir,
             report,
         })
     }
@@ -410,29 +401,27 @@ impl Latest<'_> {
     }
 }
 
-/// Carries out a plan in the folder of `lock`, taking the lock if it isn't held yet: downloads,
-/// then replaces and deletes files and writes the metadata files.
-/// Returns how many files were downloaded rather than found in place.
+/// Carries out a plan in the install folder `dir`, whose lock must be held: downloads, then
+/// replaces and deletes files and writes the metadata files. Returns how many files were downloaded
+/// rather than found in place.
 fn apply(
     api: &Api,
     game: &GameConfig,
     release: &Release,
     plan: &Plan,
-    lock: &mut InstallLock,
+    dir: &Path,
     report: &dyn Report,
 ) -> Result<usize> {
-    let dir = lock.dir();
     let server = api.server;
-    fs::create_dir_all(dir).map_err(file_error(FileAction::Create, dir))?;
-    lock.hold()?;
     // Checked again: an incomplete install doesn't say what its executable is, the server does.
     if game_running(dir, &game.game_start_exe_name) {
         return Err(Error::GameRunning);
     }
-    // A new install writes manifest.json first, so an interrupted one is found and resumed as
-    // an incomplete install. An update keeps the old metadata until the
-    // end: its old version is what makes the next run resume it.
-    if metadata::state(dir, server).is_none() {
+    // The manifest.json of an install with nothing downloaded yet has no files. It gets them first:
+    // if this is interrupted and a newer version comes out, the next run knows what to delete. Any
+    // other install keeps its old metadata until the end, where it makes the next run resume.
+    let no_files = metadata::manifest_header(dir).is_none() && metadata::old_files(dir).is_empty();
+    if no_files && metadata::installed(dir, server).is_none() {
         metadata::write_manifest(dir, server, game, &release.manifest.file)?;
     }
     let downloaded = download_all(&api.client, release, &plan.download, dir, report)?;
@@ -449,34 +438,82 @@ mod tests {
 
     use crate::core::api::{Cdn, FileEntry, Manifest};
     use crate::core::launch::CommandlineError;
-    use crate::core::location::FolderSource;
     use crate::core::test_util::{
         Recorder, crc, serve, serve_game, serve_names, serve_refusals, start_stand_in, test_game,
         test_server, test_target,
     };
 
-    #[test]
-    fn mismatches_stop_before_any_request() {
-        let dir = test_target("mismatch").parent().unwrap().to_path_buf();
-        metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
-        let run_with = |server, path: &Path| {
-            let options = Options {
-                server,
-                path: Some(path.to_path_buf()),
-                ..Default::default()
-            };
-            find_target(&options, &Recorder::default()).err().unwrap()
+    fn launch_with(offline: bool, commandline: Option<&str>) -> Command<'_> {
+        let how = Launch {
+            commandline,
+            foreground: false,
         };
-        let err = run_with(Some(Server::JP), &dir);
+        Command::Launch { offline, how }
+    }
+
+    #[test]
+    fn only_init_makes_a_new_install() {
+        let parent = test_target("init").parent().unwrap().to_path_buf();
+        let dir = parent.join("new");
+        let init = |given| init(Some(&dir), given, &Recorder::default());
+        for command in [
+            Command::Update,
+            launch_with(false, None),
+            launch_with(true, None),
+            Command::Verify,
+        ] {
+            let err = run(command, Some(&dir), &Recorder::default()).unwrap_err();
+            assert!(
+                matches!(&err, Error::NotInstalled { dir: d } if *d == dir),
+                "{err:?}"
+            );
+        }
+        let err = find_target(Some(&dir)).unwrap_err();
+        assert!(matches!(err, Error::NotInstalled { .. }), "{err:?}");
+        assert!(!dir.exists());
+
+        init(Some(Server::KR)).unwrap();
+        let target = find_target(Some(&dir)).unwrap();
+        assert_eq!((target.server, target.installed), (Server::KR, None));
+        // Again, it changes nothing, whatever else is in the folder by then.
+        let manifest = || fs::read(dir.join(metadata::MANIFEST_FILE)).unwrap();
+        let before = manifest();
+        fs::write(dir.join("arknights.sh"), "").unwrap();
+        init(None).unwrap();
+        init(Some(Server::KR)).unwrap();
+        let err = init(Some(Server::EN)).unwrap_err();
         assert!(
-            matches!(&err, Error::WrongServer { tag, server: Server::JP, .. }
-                if tag == "Arknights_EN"),
+            matches!(
+                err,
+                Error::WrongServer {
+                    installed: Server::KR,
+                    given: Server::EN,
+                    ..
+                }
+            ),
             "{err:?}"
         );
-        // Mixed metadata: whichever server is chosen, the other one's metadata disagrees.
-        metadata::write_manifest(&dir, Server::KR, &test_game(), &[]).unwrap();
-        let err = run_with(None, &dir);
-        assert!(matches!(err, Error::WrongServer { .. }), "{err:?}");
+        assert_eq!(manifest(), before);
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_locked_install_is_left_alone() {
+        let dir = test_target("locked").parent().unwrap().to_path_buf();
+        metadata::write_new_manifest(&dir, Server::EN).unwrap();
+        let lock = InstallLock::hold(&dir).unwrap();
+        let error = |command| run(command, Some(&dir), &Recorder::default()).unwrap_err();
+        for command in [Command::Update, launch_with(false, None), Command::Verify] {
+            let err = error(command);
+            assert!(matches!(err, Error::Locked { .. }), "{err:?}");
+        }
+        // It only reads, so it gets further.
+        let err = error(launch_with(true, None));
+        assert!(
+            matches!(err, Error::DamagedOffline(Damage::Incomplete)),
+            "{err:?}"
+        );
+        drop(lock);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -486,12 +523,9 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf();
-        let options = Options {
-            path: Some(dir.clone()),
-            commandline: Some("\"umu-run %command%".into()),
-            ..Default::default()
-        };
-        let err = find_target(&options, &Recorder::default()).err().unwrap();
+        metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
+        let command = launch_with(false, Some("\"umu-run %command%"));
+        let err = run(command, Some(&dir), &Recorder::default()).unwrap_err();
         assert!(
             matches!(err, Error::Commandline(CommandlineError::UnclosedQuote)),
             "{err:?}"
@@ -500,37 +534,25 @@ mod tests {
     }
 
     #[test]
-    fn target_with_and_without_an_install() {
-        let dir = test_target("target").parent().unwrap().to_path_buf();
-        let options = Options {
-            server: Some(Server::EN),
-            path: Some(dir.clone()),
-            ..Default::default()
-        };
-        let find = || find_target(&options, &Recorder::default()).unwrap();
-        assert_eq!(find().folder.state, None);
-        metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
-        let installed = Installed::from(test_game());
-        assert_eq!(find().folder.installed(), Some(&installed));
-        fs::remove_dir_all(&dir).unwrap();
+    fn install_folders() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(install_dir(None).unwrap(), cwd);
+        assert_eq!(
+            install_dir(Some(Path::new("games"))).unwrap(),
+            cwd.join("games")
+        );
     }
 
     #[test]
     fn commands_while_the_game_runs() {
         let dir = test_target("game-running").parent().unwrap().to_path_buf();
         metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
-        let options = Options {
-            path: Some(dir.clone()),
-            ..Default::default()
-        };
-        let error = |command| run(command, &options, &Recorder::default()).unwrap_err();
-        let offline = || Command::Launch { offline: true };
+        let error = |command| run(command, Some(&dir), &Recorder::default()).unwrap_err();
 
         let mut game = start_stand_in(&dir.join("Arknights.exe"));
-        let online = Command::Launch { offline: false };
-        let starting = [Command::Play, online, offline()].map(error);
-        let writing = [Command::Install, Command::Update, Command::Verify].map(error);
-        let status = find_target(&options, &Recorder::default());
+        let starting = [launch_with(false, None), launch_with(true, None)].map(error);
+        let writing = [Command::Update, Command::Verify].map(error);
+        let status = find_target(Some(&dir));
         game.kill().unwrap();
         game.wait().unwrap();
         for err in starting {
@@ -579,10 +601,7 @@ mod tests {
 
         let report = Recorder::default();
         let api = Api::connect(test_server(""), &report);
-        let mut lock = InstallLock::new(&dir);
-        let downloaded = apply(&api, &game, &release, &plan, &mut lock, &report).unwrap();
-        let second = InstallLock::new(&dir).hold();
-        assert!(matches!(second, Err(Error::Locked { .. })), "{second:?}");
+        let downloaded = apply(&api, &game, &release, &plan, &dir, &report).unwrap();
         assert_eq!(downloaded, 2);
         assert_eq!(fs::read(dir.join("sub/a.bin")).unwrap(), b"a.bin");
         assert_eq!(fs::read(dir.join("b.bin")).unwrap(), b"b.bin");
@@ -591,8 +610,8 @@ mod tests {
             "old file, its .tmp and its folder deleted"
         );
         // The metadata is the official launcher's.
-        let complete = || Some(State::Complete(Installed::from(test_game())));
-        assert_eq!(metadata::state(&dir, Server::EN), complete());
+        let complete = || Some(Installed::from(test_game()));
+        assert_eq!(metadata::installed(&dir, Server::EN), complete());
         assert_eq!(
             metadata::manifest_header(&dir),
             Some(ManifestHeader {
@@ -616,9 +635,8 @@ mod tests {
         let old = game_files(&metadata::old_files(&dir)).unwrap();
         let plan = super::plan(&files, &old, &dir);
         assert!(plan.download.is_empty() && plan.delete.is_empty());
-        apply(&api, &game, &release, &plan, &mut lock, &report).unwrap();
-        assert_eq!(metadata::state(&dir, Server::EN), complete());
-        drop(lock);
+        apply(&api, &game, &release, &plan, &dir, &report).unwrap();
+        assert_eq!(metadata::installed(&dir, Server::EN), complete());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -658,7 +676,6 @@ mod tests {
                 Event::UpToDate { .. } => "up to date",
                 Event::Repairing(_) => "repair",
                 Event::Updating { .. } => "update",
-                Event::Resuming { .. } => "resume",
                 Event::Installing { .. } => "install",
                 Event::Done => "done",
                 _ => return,
@@ -669,18 +686,17 @@ mod tests {
         fn progress(&self, _: crate::core::report::Progress) {}
     }
 
-    /// Runs `install_or_update` for the folder `dir` with the server at `url`. Returns the version
+    /// Runs `update_if_needed` for the folder `dir` with the server at `url`. Returns the version
     /// installed then, and what was decided.
     fn decide(url: &str, dir: &Path, launching: bool) -> (Result<String>, Vec<&'static str>) {
         let report = Decisions::default();
-        let folder = Folder {
+        let target = Target {
             dir: dir.to_path_buf(),
-            source: FolderSource::Given,
-            state: metadata::state(dir, Server::EN),
+            server: Server::EN,
+            installed: metadata::installed(dir, Server::EN),
         };
         let api = Api::connect(test_server(url), &report);
-        let mut lock = InstallLock::new(dir);
-        let result = install_or_update(&api, &folder, &mut lock, launching, &report);
+        let result = update_if_needed(&api, &target, launching, &report);
         let decisions = report.0.into_inner().unwrap();
         (result.map(|installed| installed.version), decisions)
     }
@@ -718,7 +734,7 @@ mod tests {
         // An incomplete install: every file's checksum is checked, not only its size.
         fs::remove_file(dir.join(metadata::CONFIG_FILE)).unwrap();
         fs::write(dir.join("kept"), "tpek").unwrap();
-        check(&new, false, "043.0.0", &["resume", "done"]);
+        check(&new, false, "043.0.0", &["install", "done"]);
         assert_eq!(read("kept").as_deref(), Some("kept"));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -811,9 +827,7 @@ mod tests {
 
         let report = Recorder::default();
         let api = Api::connect(test_server(""), &report);
-        let mut lock = InstallLock::new(&dir);
-        apply(&api, &test_game(), &release, &plan, &mut lock, &report).unwrap();
-        drop(lock);
+        apply(&api, &test_game(), &release, &plan, &dir, &report).unwrap();
         let names = tree(&dir);
         assert_eq!(
             names
@@ -837,11 +851,12 @@ mod tests {
     }
 
     #[test]
-    fn new_install_writes_manifest_first() {
+    fn an_interrupted_first_download_knows_its_files() {
         let dir = test_target("manifest-first")
             .parent()
             .unwrap()
             .to_path_buf();
+        metadata::write_new_manifest(&dir, Server::EN).unwrap();
         // A file where a folder should be: the download fails at once with a disk error, as
         // if the install was interrupted.
         fs::write(dir.join("blocker"), "").unwrap();
@@ -866,12 +881,9 @@ mod tests {
         let report = Recorder::default();
         let api = Api::connect(test_server(""), &report);
         let game = test_game();
-        let mut lock = InstallLock::new(&dir);
-        apply(&api, &game, &release, &plan, &mut lock, &report).unwrap_err();
-        // The next run finds an incomplete install, and resumes it.
-        assert_eq!(metadata::state(&dir, Server::EN), Some(State::Incomplete));
+        apply(&api, &game, &release, &plan, &dir, &report).unwrap_err();
+        assert_eq!(metadata::installed(&dir, Server::EN), None);
         assert_eq!(metadata::old_files(&dir).len(), 1);
-        drop(lock);
         fs::remove_dir_all(&dir).unwrap();
     }
 

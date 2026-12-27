@@ -11,9 +11,10 @@ fn closed_pipe() -> Stdio {
 
 #[test]
 fn a_closed_output_is_ignored() {
-    // An empty folder: lancet prints its first lines, then an error, without going online.
+    // An unfinished install: lancet prints its first lines, then an error, without going online.
     let dir = std::env::temp_dir().join(format!("lancet-closed-output-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), r#"{"name": "Arknights_EN"}"#).unwrap();
     let lancet = |stdout: Stdio, stderr: Stdio| {
         Command::new(env!("CARGO_BIN_EXE_lancet"))
             .args(["launch", "--offline"])
@@ -27,7 +28,10 @@ fn a_closed_output_is_ignored() {
 
     let output = lancet(closed_pipe(), Stdio::piped());
     let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(errors.starts_with("error: no Arknights_"), "{errors}");
+    assert!(
+        errors.starts_with("error: the install is incomplete"),
+        "{errors}"
+    );
     assert_eq!(output.status.code(), Some(1));
     // The error itself can't be shown either, but the exit code is still right.
     let output = lancet(Stdio::null(), closed_pipe());

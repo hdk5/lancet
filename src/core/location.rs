@@ -1,4 +1,4 @@
-//! Finding the install and its server, or choosing where a new one goes.
+//! Finding the install in a folder and its server, or choosing the server of a new one.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -6,189 +6,78 @@ use std::path::{Path, PathBuf};
 
 use crate::core::error::{Error, FileAction, Result, file_error};
 use crate::core::lock::LOCK_FILE;
-use crate::core::metadata::{self, Installed, State};
-use crate::core::report::{Event, Report};
+use crate::core::metadata::{self, Installed};
 use crate::core::server::Server;
 
 /// Files that don't count when deciding whether a folder is empty, in
 /// lowercase.
 const IGNORED_FILES: [&str; 4] = ["desktop.ini", "thumbs.db", ".ds_store", LOCK_FILE];
 
-/// Why a server was chosen.
+/// Why a server was chosen for a new install.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ServerSource {
     /// It was given as an option.
     Given,
-    /// Its install was found, and no other server's.
-    Install,
-    /// Installs of these servers were found, its own among them.
-    SeveralInstalls(Vec<&'static Server>),
     /// It's the one for this locale of the user's.
     Locale(String),
     /// Nothing says which one.
     Default,
 }
 
-/// Picks the server: the one `given` as an option, else the server of an install found in any
-/// state, else the one for the user's `locale`. If several servers have an install,
-/// prefer the one for the locale, else EN, then JP. Returns the server and why it was chosen.
+/// The install a command works on.
+#[derive(Debug)]
+pub struct Target {
+    /// Its folder.
+    pub dir: PathBuf,
+    pub server: &'static Server,
+    /// What's installed in it. None if the install is incomplete: nothing downloaded yet, not
+    /// finished, or damaged.
+    pub installed: Option<Installed>,
+}
+
+/// The install in `dir` itself, if there's one, complete or not. Its metadata must agree on a server
+/// lancet knows.
+pub fn find_install(dir: &Path) -> Result<Option<Target>> {
+    let tags = metadata::tags_named(dir);
+    let server = match &tags[..] {
+        [] => return Ok(None),
+        [tag] => Server::from_tag(tag),
+        _ => None,
+    };
+    let dir = dir.to_path_buf();
+    match server {
+        Some(server) => Ok(Some(Target {
+            installed: metadata::installed(&dir, server),
+            dir,
+            server,
+        })),
+        None => Err(Error::UnclearServer { dir, tags }),
+    }
+}
+
+/// Checks that a new install can go into `dir`: it must be missing, or empty apart from the ignored
+/// files and lancet's own executable, which may sit in the folder it installs into.
+pub fn check_new_folder(dir: &Path) -> Result<()> {
+    let exe = std::env::current_exe().ok();
+    match is_empty_dir(dir, exe.as_deref())? {
+        true => Ok(()),
+        false => Err(Error::FolderInUse {
+            dir: dir.to_path_buf(),
+        }),
+    }
+}
+
+/// The server for a new install, and why: the one `given` as an option, or else the one for the
+/// user's `locale`.
 pub fn choose_server(
     given: Option<&'static Server>,
-    path: Option<&Path>,
-    cwd: &Path,
-    locale: Option<&str>,
+    locale: Option<String>,
 ) -> (&'static Server, ServerSource) {
-    if let Some(server) = given {
-        return (server, ServerSource::Given);
+    match (given, locale) {
+        (Some(server), _) => (server, ServerSource::Given),
+        (None, Some(locale)) => (Server::for_locale(&locale), ServerSource::Locale(locale)),
+        (None, None) => (Server::EN, ServerSource::Default),
     }
-    let found: Vec<&'static Server> = Server::ALL
-        .into_iter()
-        .filter(|&server| !find_installs(path, cwd, server).is_empty())
-        .collect();
-    let for_locale = locale.map(Server::for_locale);
-    match (&found[..], locale) {
-        ([], Some(locale)) => (
-            Server::for_locale(locale),
-            ServerSource::Locale(locale.into()),
-        ),
-        ([], None) => (Server::EN, ServerSource::Default),
-        ([server], _) => (*server, ServerSource::Install),
-        ([first, ..], _) => {
-            let server = found
-                .iter()
-                .copied()
-                .find(|s| Some(*s) == for_locale)
-                .unwrap_or(*first);
-            (server, ServerSource::SeveralInstalls(found))
-        }
-    }
-}
-
-/// The folder a command works on.
-pub struct Folder {
-    pub dir: PathBuf,
-    pub source: FolderSource,
-    /// The state of the install in it, if there's one.
-    pub state: Option<State>,
-}
-
-impl Folder {
-    /// What's installed in it, if the install is complete.
-    pub fn installed(&self) -> Option<&Installed> {
-        match &self.state {
-            Some(State::Complete(installed)) => Some(installed),
-            Some(State::Incomplete) | None => None,
-        }
-    }
-}
-
-/// Why a folder was chosen.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FolderSource {
-    /// It was given as an option.
-    Given,
-    /// An install was found there.
-    Found,
-    /// It's where a new install goes.
-    Default,
-}
-
-/// An install found, and its state.
-pub struct Install {
-    pub dir: PathBuf,
-    pub state: State,
-}
-
-impl Install {
-    fn is_complete(&self) -> bool {
-        matches!(self.state, State::Complete(_))
-    }
-}
-
-/// Where an install of `server` may be: only `path` if given, else the
-/// current directory `cwd` and its `Arknights_XX`. Nothing else is searched.
-fn candidates(path: Option<&Path>, cwd: &Path, server: &Server) -> Vec<PathBuf> {
-    match path {
-        Some(path) => vec![cwd.join(path)],
-        None => vec![cwd.to_path_buf(), cwd.join(server.tag)],
-    }
-}
-
-/// Every install of `server` among the candidates, in candidate order.
-pub fn find_installs(path: Option<&Path>, cwd: &Path, server: &Server) -> Vec<Install> {
-    candidates(path, cwd, server)
-        .into_iter()
-        .filter_map(|dir| {
-            let state = metadata::state(&dir, server)?;
-            Some(Install { dir, state })
-        })
-        .collect()
-}
-
-/// The folder where the install of `server` is or goes. Of the installs found, a complete one is
-/// preferred over an incomplete one; then the first in candidate order. A new install goes into
-/// `path`, the folder given as an option, or else `Arknights_XX` in the current directory.
-/// [`check_folder`] says whether it may be used.
-pub fn install_folder(
-    path: Option<&Path>,
-    cwd: &Path,
-    server: &Server,
-    report: &dyn Report,
-) -> Folder {
-    let installs = find_installs(path, cwd, server);
-    let complete: Vec<&Path> = installs
-        .iter()
-        .filter(|i| i.is_complete())
-        .map(|i| i.dir.as_path())
-        .collect();
-    if complete.len() > 1 {
-        report.event(Event::SeveralInstalls {
-            server,
-            dirs: &complete,
-        });
-    }
-    let install = installs.into_iter().min_by_key(|i| !i.is_complete());
-    let source = match (path, &install) {
-        (Some(_), _) => FolderSource::Given,
-        (None, Some(_)) => FolderSource::Found,
-        (None, None) => FolderSource::Default,
-    };
-    let (dir, state) = match (install, path) {
-        (Some(install), _) => (install.dir, Some(install.state)),
-        (None, Some(path)) => (cwd.join(path), None),
-        (None, None) => (cwd.join(server.tag), None),
-    };
-    Folder { dir, source, state }
-}
-
-/// Checks that the folder from [`install_folder`] may be used for `server`, chosen for
-/// `server_source`: none of its metadata may name another server, and a folder without an
-/// install must be empty apart from the ignored files and lancet's own executable, so lancet can
-/// install next to itself.
-pub fn check_folder(
-    folder: &Folder,
-    server: &'static Server,
-    server_source: &ServerSource,
-) -> Result<()> {
-    let dir = &folder.dir;
-    let tags = metadata::tags_named(dir);
-    if let Some(tag) = tags.into_iter().find(|t| t != server.tag) {
-        return Err(Error::WrongServer {
-            dir: dir.clone(),
-            tag,
-            server,
-            server_source: server_source.clone(),
-            folder_source: folder.source,
-        });
-    }
-    let exe = std::env::current_exe().ok();
-    if folder.state.is_none() && !is_empty_dir(dir, exe.as_deref())? {
-        return Err(Error::FolderInUse {
-            server,
-            dir: dir.clone(),
-        });
-    }
-    Ok(())
 }
 
 /// Whether `dir` is missing or holds nothing but the ignored files and the executable `exe`.
@@ -214,171 +103,93 @@ fn is_empty_dir(dir: &Path, exe: Option<&Path>) -> Result<bool> {
 mod tests {
     use super::*;
 
-    use crate::core::test_util::{Recorder, test_game, test_target};
+    use crate::core::test_util::{test_game, test_target};
 
     #[test]
-    fn server_from_installs() {
-        let cwd = test_target("choose").parent().unwrap().to_path_buf();
-        let choose = |given| choose_server(given, None, &cwd, None);
-        let choose_in = |locale| choose_server(None, None, &cwd, Some(locale));
-        assert_eq!(choose(None), (Server::EN, ServerSource::Default));
-        assert_eq!(choose(Some(Server::KR)), (Server::KR, ServerSource::Given));
+    fn servers_for_new_installs() {
+        let choose = |given, locale: Option<&str>| choose_server(given, locale.map(Into::into));
+        assert_eq!(choose(None, None), (Server::EN, ServerSource::Default));
         assert_eq!(
-            choose_in("ja-JP"),
+            choose(None, Some("ja-JP")),
             (Server::JP, ServerSource::Locale("ja-JP".into()))
         );
-        assert_eq!(choose_in("ko").0, Server::KR);
-
-        // An incomplete KR install in Arknights_KR is found.
-        let game = test_game();
-        let kr = cwd.join("Arknights_KR");
-        fs::create_dir(&kr).unwrap();
-        metadata::write_manifest(&kr, Server::KR, &game, &[]).unwrap();
-        assert_eq!(choose(None), (Server::KR, ServerSource::Install));
-        assert_eq!(choose_in("ja").0, Server::KR, "an install beats the locale");
-
-        // The current directory itself holds a JP install: both found, JP preferred.
-        metadata::write_config(&cwd, Server::JP, &game).unwrap();
-        let both = ServerSource::SeveralInstalls(vec![Server::JP, Server::KR]);
-        assert_eq!(choose(None), (Server::JP, both));
-        assert_eq!(choose(Some(Server::KR)).0, Server::KR);
-        // ... unless the locale picks the other one.
-        assert_eq!(choose_in("ko-KR").0, Server::KR);
-        assert_eq!(choose_in("en-US").0, Server::JP);
-
-        // With a path given, only that folder counts: its metadata decides.
-        assert_eq!(choose_server(None, Some(&kr), &cwd, None).0, Server::KR);
-        let empty = cwd.join("empty");
         assert_eq!(
-            choose_server(None, Some(&empty), &cwd, Some("ja")).0,
-            Server::JP
+            choose(Some(Server::KR), Some("ja-JP")),
+            (Server::KR, ServerSource::Given)
         );
-        // A damaged install still names its server.
-        let damaged = cwd.join("damaged");
-        fs::create_dir(&damaged).unwrap();
-        metadata::write_manifest(&damaged, Server::KR, &game, &[]).unwrap();
-        assert_eq!(
-            choose_server(None, Some(&damaged), &cwd, None).0,
-            Server::KR
-        );
-        fs::remove_dir_all(&cwd).unwrap();
     }
 
     #[test]
-    fn discovery_and_new_location() {
-        let cwd = test_target("location").parent().unwrap().to_path_buf();
-        let quiet = Recorder::default();
-        let en = Server::EN;
-        let dir = |path: Option<&Path>, server| {
-            let folder = install_folder(path, &cwd, server, &quiet);
-            (folder.dir, folder.state)
-        };
-        let source = |path| install_folder(path, &cwd, en, &quiet).source;
-        let check = |dir: &Path| {
-            let folder = install_folder(Some(dir), &cwd, en, &quiet);
-            check_folder(&folder, en, &ServerSource::Default)
-        };
-
-        // Without a path: the current directory, then Arknights_XX in it.
-        assert_eq!(
-            candidates(None, &cwd, en),
-            [cwd.clone(), cwd.join("Arknights_EN")]
-        );
-        assert_eq!(candidates(Some(Path::new("x")), &cwd, en), [cwd.join("x")]);
-
-        // Nothing found: a new Arknights_EN, even when the current directory holds other files.
-        fs::write(cwd.join("lancet.exe"), "").unwrap();
-        assert_eq!(dir(None, en), (cwd.join("Arknights_EN"), None));
-        assert_eq!(source(None), FolderSource::Default);
-        // With a path: that folder, if it's empty apart from the ignored files.
-        let target = cwd.join("target");
-        fs::create_dir(&target).unwrap();
+    fn folders_for_new_installs() {
+        let dir = test_target("new").parent().unwrap().to_path_buf();
+        // Only one that's empty apart from the ignored files.
         for name in ["desktop.ini", "Thumbs.db", ".DS_Store", ".lancet-lock"] {
-            fs::write(target.join(name), "").unwrap();
+            fs::write(dir.join(name), "").unwrap();
         }
-        assert_eq!(dir(Some(&target), en), (target.clone(), None));
-        assert_eq!(source(Some(&target)), FolderSource::Given);
-        check(&target).unwrap();
+        check_new_folder(&dir).unwrap();
         // ... and apart from lancet itself, so it can install next to itself.
-        let exe = target.join("lancet.exe");
+        let exe = dir.join("lancet.exe");
         fs::write(&exe, "").unwrap();
-        assert!(is_empty_dir(&target, Some(&exe)).unwrap());
-        assert!(is_empty_dir(&target, Some(&target.join(".").join("lancet.exe"))).unwrap());
-        assert!(!is_empty_dir(&target, Some(&cwd.join("lancet.exe"))).unwrap());
-        assert!(!is_empty_dir(&target, None).unwrap());
+        assert!(is_empty_dir(&dir, Some(&exe)).unwrap());
+        assert!(is_empty_dir(&dir, Some(&dir.join(".").join("lancet.exe"))).unwrap());
+        assert!(!is_empty_dir(&dir, Some(&dir.join("desktop.ini"))).unwrap());
+        assert!(!is_empty_dir(&dir, None).unwrap());
         fs::remove_file(&exe).unwrap();
-        fs::write(target.join("other.txt"), "").unwrap();
-        let err = check(&target).unwrap_err();
+        // An install in a subfolder isn't looked for: it's just another file.
+        let sub = dir.join("Arknights_EN");
+        fs::create_dir(&sub).unwrap();
+        metadata::write_config(&sub, Server::EN, &test_game()).unwrap();
+        assert!(find_install(&dir).unwrap().is_none());
+        let err = check_new_folder(&dir).unwrap_err();
         assert!(
-            matches!(&err, Error::FolderInUse { dir, .. } if *dir == target),
+            matches!(&err, Error::FolderInUse { dir: used } if *used == dir),
             "{err:?}"
         );
-        // A relative path is resolved against the current directory.
-        assert_eq!(dir(Some(Path::new("new")), en), (cwd.join("new"), None));
-
-        // An incomplete install in Arknights_EN is found, even with other files in it.
-        let game = test_game();
-        let sub = cwd.join("Arknights_EN");
-        fs::create_dir(&sub).unwrap();
-        fs::write(sub.join("other.txt"), "").unwrap();
-        metadata::write_manifest(&sub, Server::EN, &game, &[]).unwrap();
-        assert_eq!(dir(None, en), (sub.clone(), Some(State::Incomplete)));
-        assert_eq!(source(None), FolderSource::Found);
-        // ... but not for another server.
-        assert_eq!(dir(None, Server::JP), (cwd.join("Arknights_JP"), None));
-
-        // A complete install wins over an incomplete one, wherever it is.
-        let complete = || Some(State::Complete(Installed::from(test_game())));
-        metadata::write_config(&cwd, Server::EN, &game).unwrap();
-        assert_eq!(dir(None, en), (cwd.clone(), complete()));
-        // With two complete ones, the first in candidate order, with a warning.
-        metadata::write_config(&sub, Server::EN, &game).unwrap();
-        assert_eq!(dir(None, en), (cwd.clone(), complete()));
-        // A path given: only that folder is checked.
-        assert_eq!(dir(Some(&sub), en), (sub.clone(), complete()));
-        assert_eq!(source(Some(&sub)), FolderSource::Given);
-        fs::remove_dir_all(&cwd).unwrap();
+        // A folder that doesn't exist yet.
+        check_new_folder(&dir.join("missing")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn server_and_folder_agree() {
-        let dir = test_target("agree").parent().unwrap().to_path_buf();
+    fn installs_found() {
+        let dir = test_target("found").parent().unwrap().to_path_buf();
         let game = test_game();
-        metadata::write_manifest(&dir, Server::JP, &game, &[]).unwrap();
-        let check = |state| {
-            let folder = Folder {
-                dir: dir.clone(),
-                source: FolderSource::Found,
-                state,
-            };
-            check_folder(&folder, Server::EN, &ServerSource::Given)
-        };
-        // The tag found, if that's the problem.
-        let wrong_tag = |state| match check(state) {
-            Err(Error::WrongServer {
-                tag,
-                server: Server::EN,
-                server_source: ServerSource::Given,
-                folder_source: FolderSource::Found,
-                ..
-            }) => Some(tag),
-            _ => None,
-        };
+        fs::write(dir.join("other.txt"), "").unwrap();
+        assert!(find_install(&dir).unwrap().is_none());
 
-        assert_eq!(wrong_tag(None).as_deref(), Some("Arknights_JP"));
-        // Metadata of another server counts even next to an install of this one.
-        metadata::write_config(&dir, Server::EN, &game).unwrap();
-        let complete = || Some(State::Complete(Installed::from(test_game())));
-        assert_eq!(wrong_tag(complete()).as_deref(), Some("Arknights_JP"));
-        metadata::write_manifest(&dir, Server::EN, &game, &[]).unwrap();
-        check(complete()).unwrap();
-        // So does a tag lancet doesn't know.
-        fs::write(
-            dir.join(metadata::MANIFEST_FILE),
-            r#"{"name": "Arknights_CN"}"#,
-        )
-        .unwrap();
-        assert_eq!(wrong_tag(complete()).as_deref(), Some("Arknights_CN"));
+        // An unfinished or damaged install still names its server.
+        let found = || {
+            let target = find_install(&dir).unwrap().unwrap();
+            assert_eq!(target.server, Server::KR);
+            target.installed
+        };
+        metadata::write_new_manifest(&dir, Server::KR).unwrap();
+        assert_eq!(found(), None);
+        metadata::write_manifest(&dir, Server::KR, &game, &[]).unwrap();
+        assert_eq!(found(), None);
+        metadata::write_config(&dir, Server::KR, &game).unwrap();
+        assert_eq!(found(), Some(Installed::from(game)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unclear_servers() {
+        let dir = test_target("unclear").parent().unwrap().to_path_buf();
+        let check = |expected: &[&str]| {
+            let err = find_install(&dir).unwrap_err();
+            assert!(
+                matches!(&err, Error::UnclearServer { tags, .. } if tags == expected),
+                "{err:?}"
+            );
+        };
+        metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
+        metadata::write_manifest(&dir, Server::JP, &test_game(), &[]).unwrap();
+        check(&["Arknights_EN", "Arknights_JP"]);
+        // A tag lancet doesn't know.
+        fs::remove_file(dir.join(metadata::CONFIG_FILE)).unwrap();
+        let manifest = dir.join(metadata::MANIFEST_FILE);
+        fs::write(manifest, r#"{"name": "Arknights_CN"}"#).unwrap();
+        check(&["Arknights_CN"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

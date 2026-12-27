@@ -73,6 +73,13 @@ struct Config {
     game_uninstall_script: String,
 }
 
+/// A `manifest.json` that only names the server: the start of a new install. Without a version, the
+/// official launcher takes it for no install.
+pub fn write_new_manifest(dir: &Path, server: &Server) -> Result<(), FileError> {
+    let manifest = serde_json::json!({ "name": server.tag, "files": [] });
+    write_json(&dir.join(MANIFEST_FILE), &manifest)
+}
+
 /// `manifest.json`: version info plus the server's file list as received, duplicates included.
 pub fn write_manifest(
     dir: &Path,
@@ -109,27 +116,6 @@ pub fn write_config(dir: &Path, server: &Server, game: &GameConfig) -> Result<()
         game_uninstall_script: game.game_uninstall_script.clone(),
     });
     write_json(&dir.join(CONFIG_FILE), &config)
-}
-
-/// The state of an install.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum State {
-    /// A `game-launcher-config.json` with a valid `vc`, which says this.
-    Complete(Installed),
-    /// No such config, but the metadata still names the server, even with a bad `vc`: a new
-    /// install that was interrupted, or a damaged install.
-    Incomplete,
-}
-
-/// The state of the install of `server` in `dir`, if there's one.
-pub fn state(dir: &Path, server: &Server) -> Option<State> {
-    if let Some(installed) = installed(dir, server) {
-        Some(State::Complete(installed))
-    } else if tags_named(dir).iter().any(|tag| tag == server.tag) {
-        Some(State::Incomplete)
-    } else {
-        None
-    }
 }
 
 /// Every game tag the metadata in `dir` names, read even when a `vc` is bad: the config's
@@ -199,7 +185,7 @@ impl From<GameConfig> for Installed {
 
 /// The install in `dir`, if it holds a complete install of `server`: a
 /// `game-launcher-config.json` with its tag and a valid `vc`.
-fn installed(dir: &Path, server: &Server) -> Option<Installed> {
+pub fn installed(dir: &Path, server: &Server) -> Option<Installed> {
     let object = check_vc(read_object(&dir.join(CONFIG_FILE))?)?;
     let config: Config = serde_json::from_value(Value::Object(object)).ok()?;
     (config.tag == server.tag).then_some(Installed {
@@ -405,23 +391,29 @@ mod tests {
         };
         // What's written is also what an install or update reports without reading it back.
         assert_eq!(installed, Installed::from(test_game()));
-        assert_eq!(state(&dir, Server::EN), Some(State::Complete(installed)));
-        assert_eq!(state(&dir, Server::JP), None);
+        assert_eq!(super::installed(&dir, Server::EN), Some(installed));
+        assert_eq!(super::installed(&dir, Server::JP), None);
 
         let tampered = text.replace("043.0.0", "044.0.0");
         fs::write(dir.join(CONFIG_FILE), tampered).unwrap();
-        assert_eq!(state(&dir, Server::EN), Some(State::Incomplete), "bad vc");
+        assert_eq!(super::installed(&dir, Server::EN), None, "bad vc");
+        assert_eq!(tags_named(&dir), ["Arknights_EN"]);
 
         // Only manifest.json: a new install that was interrupted, or the official launcher
         // deleted a bad config.
         write_manifest(&dir, Server::EN, &game, &files).unwrap();
         fs::remove_file(dir.join(CONFIG_FILE)).unwrap();
-        assert_eq!(state(&dir, Server::EN), Some(State::Incomplete));
-        assert_eq!(state(&dir, Server::JP), None);
+        assert_eq!(super::installed(&dir, Server::EN), None);
         assert_eq!(tags_named(&dir), ["Arknights_EN"]);
         fs::remove_file(dir.join(MANIFEST_FILE)).unwrap();
-        assert_eq!(state(&dir, Server::EN), None);
         assert!(tags_named(&dir).is_empty());
+
+        // A new install only names its server: no version, and no files to go by.
+        write_new_manifest(&dir, Server::KR).unwrap();
+        assert_eq!(tags_named(&dir), ["Arknights_KR"]);
+        assert_eq!(super::installed(&dir, Server::KR), None);
+        assert_eq!(manifest_header(&dir), None);
+        assert!(old_files(&dir).is_empty());
 
         fs::remove_dir_all(&dir).unwrap();
     }

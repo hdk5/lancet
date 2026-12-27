@@ -6,23 +6,29 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::core::api::{FeedError, RequestError};
-use crate::core::commands::Target;
 use crate::core::download::DownloadError;
 use crate::core::error::Error;
+use crate::core::location::{ServerSource, Target};
 use crate::core::plan::Damage;
 use crate::core::server::Server;
 
 /// Something that happened, or is about to.
 pub enum Event<'a> {
-    /// The server and the folder a command works on. `new_folder`: it doesn't exist yet.
-    Chosen {
+    /// The install a command works on.
+    Found {
         target: &'a Target,
+    },
+    /// A new install was started in `dir`, for this server, chosen because of `source`. Nothing is
+    /// downloaded yet. `new_folder`: `dir` didn't exist before.
+    Initialized {
+        server: &'a Server,
+        source: &'a ServerSource,
+        dir: &'a Path,
         new_folder: bool,
     },
-    /// Several complete installs of `server` were found; the first one is used.
-    SeveralInstalls {
-        server: &'a Server,
-        dirs: &'a [&'a Path],
+    /// There's an install already, so no new one was started.
+    AlreadyInitialized {
+        target: &'a Target,
     },
 
     /// The official launcher's version, sent in requests, was read from its feed at `url`.
@@ -65,10 +71,7 @@ pub enum Event<'a> {
         from: &'a str,
         to: &'a str,
     },
-    /// An interrupted new install is finished, or a damaged install repaired.
-    Resuming {
-        server: &'a Server,
-    },
+    /// The game is downloaded for the first time, or an unfinished or damaged install completed.
     Installing {
         server: &'a Server,
         version: &'a str,
@@ -80,13 +83,13 @@ pub enum Event<'a> {
         to: &'a str,
         files: usize,
     },
-    /// What an install, update or repair will likely download, and how many files it deletes.
+    /// What an update or repair will likely download, and how many files it deletes.
     Planned {
         download: DownloadSize,
         free: Option<u64>,
         delete: usize,
     },
-    /// An install or update is finished.
+    /// An update is finished.
     Done,
     /// A check of all `files` files is finished. `downloaded` of them were damaged, or with
     /// `updated`, damaged or outdated.

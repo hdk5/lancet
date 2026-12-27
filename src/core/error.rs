@@ -9,7 +9,6 @@ use std::process::ExitStatus;
 use crate::core::api::RequestError;
 use crate::core::download::FailedDownload;
 use crate::core::launch::CommandlineError;
-use crate::core::location::{FolderSource, ServerSource};
 use crate::core::plan::{Damage, FileListError};
 use crate::core::server::Server;
 
@@ -32,23 +31,17 @@ pub enum Error {
         error: FileListError,
     },
     /// The command needs an install, and there's none in `dir`.
-    NotInstalled {
-        server: &'static Server,
-        dir: PathBuf,
-    },
-    /// The metadata in `dir` names the game tag `tag`, not that of `server`.
+    NotInstalled { dir: PathBuf },
+    /// `dir` has an install of the server `installed`, not of the one `given` as an option.
     WrongServer {
         dir: PathBuf,
-        tag: String,
-        server: &'static Server,
-        server_source: ServerSource,
-        folder_source: FolderSource,
+        installed: &'static Server,
+        given: &'static Server,
     },
+    /// The metadata in `dir` doesn't agree on a server lancet knows. It names these game `tags`.
+    UnclearServer { dir: PathBuf, tags: Vec<String> },
     /// `dir` holds other files and no install, so nothing is installed there.
-    FolderInUse {
-        server: &'static Server,
-        dir: PathBuf,
-    },
+    FolderInUse { dir: PathBuf },
     /// Another lancet works on the install in `dir`.
     Locked { dir: PathBuf },
     /// The download, with a margin to spare, doesn't fit in the free space. All in bytes.

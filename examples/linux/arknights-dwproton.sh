@@ -1,7 +1,8 @@
 #!/bin/sh
 # Starts Arknights through umu-launcher and DWProton.
-# Put it next to lancet and make it executable: chmod +x arknights-dwproton.sh
-# Arguments go to lancet, for example: ./arknights-dwproton.sh --server jp
+# Run ./lancet init in the game's folder, then put this next to lancet there and make
+# it executable: chmod +x arknights-dwproton.sh
+# Arguments go to lancet launch, for example: ./arknights-dwproton.sh --offline
 
 # umu doesn't download DWProton. Left empty, this finds the most recently built
 # DWProton in the folders Steam keeps compatibility tools in: its own (native,
@@ -32,4 +33,4 @@ if [ -z "$proton" ]; then
     fi
 fi
 
-cd "$(dirname "$0")" && exec ./lancet --commandline "env WINEPREFIX=\"$HOME/.arknights\" GAMEID=0 PROTONPATH=\"$proton\" umu-run %command%" "$@"
+cd "$(dirname "$0")" && exec ./lancet launch --commandline "env WINEPREFIX=\"$HOME/.arknights\" GAMEID=0 PROTONPATH=\"$proton\" umu-run %command%" "$@"

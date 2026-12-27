@@ -4,7 +4,7 @@
 pub struct Server {
     /// The server code, such as `EN`.
     pub name: &'static str,
-    /// The game tag the API and the metadata files use; also the default install folder name.
+    /// The game tag the API and the metadata files use.
     pub tag: &'static str,
     /// The address of the launcher API.
     pub api: &'static str,
@@ -34,7 +34,6 @@ impl Server {
         launcher_feed: "https://launcher-pkg-ark-kr.yo-star.com/install_pkg/game_launcher/Arknights_KR/latest.yml",
     };
 
-    /// In the order to prefer when installs of several servers are found.
     pub const ALL: [&'static Server; 3] = [Server::EN, Server::JP, Server::KR];
 
     /// The server with this game tag.
