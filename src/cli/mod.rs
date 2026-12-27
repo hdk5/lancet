@@ -7,6 +7,7 @@ mod console;
 mod text;
 
 use std::io::{self, IsTerminal};
+use std::panic;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -20,6 +21,12 @@ use console::Console;
 const USAGE: u8 = 2;
 
 pub fn main() -> ExitCode {
+    // A panic is a bug in lancet. In a window of lancet's own, its message needs the pause too.
+    let show = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        show(info);
+        console::pause_if_own();
+    }));
     let args = match Args::try_parse() {
         Ok(args) => args,
         // Wrong options: clap's message and its exit code (2), but in a window of lancet's own,
