@@ -273,16 +273,17 @@ fn check_vc(mut object: Map<String, Value>) -> Option<Map<String, Value>> {
 
 /// Passes `push`, piece by piece, the text JavaScript's `Array.prototype.join` turns a value into:
 /// `null` becomes `""`, arrays their elements joined by `,` (nested arrays the same way), objects
-/// `[object Object]`.
+/// `[object Object]`. Panics on a number that isn't a 64-bit integer: the official launcher doesn't
+/// write any yet.
 fn join_text(value: &Value, push: &mut impl FnMut(&str)) {
     match value {
         Value::Null => {}
-        Value::Bool(b) => push(&b.to_string()),
-        Value::Number(n) => match n.as_f64() {
-            // JavaScript has no integer type: 1.0 is written 1.
-            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => push(&format!("{f:.0}")),
-            _ => push(&n.to_string()),
-        },
+        // JavaScript may write it differently than serde_json, and with the wrong text, a good file
+        // would look damaged.
+        Value::Number(n) if n.is_f64() => {
+            unimplemented!("lancet can't check a file with the number {n}; please report this")
+        }
+        Value::Bool(_) | Value::Number(_) => push(&value.to_string()),
         Value::String(s) => push(s),
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
@@ -444,8 +445,7 @@ mod tests {
             (json!(false), "false"),
             (json!(0), "0"),
             (json!(-12), "-12"),
-            (json!(5.0), "5"),
-            (json!(-2.5), "-2.5"),
+            (json!(7513237676524997000_u64), "7513237676524997000"),
             (json!(""), ""),
             (json!("a,b;c \"d\""), "a,b;c \"d\""),
             (json!("明日方舟"), "明日方舟"),
@@ -453,9 +453,16 @@ mod tests {
             (json!(["-a"]), "-a"),
             (json!(["-a", "-b"]), "-a,-b"),
             (json!([null, null]), ","),
-            (json!([1, [2, [], [3.0, "x"]], false]), "1,2,,3,x,false"),
+            (json!([1, [2, [], [3, "x"]], false]), "1,2,,3,x,false"),
             (json!({}), "[object Object]"),
             (json!([{"a": 1}, "b"]), "[object Object],b"),
+            // Not supported: `join_text` panics on these.
+            // (json!(5.0), "5"),
+            // (json!(-2.5), "-2.5"),
+            // (json!(-0.0), "0"),
+            // (json!(0.000001), "0.000001"),
+            // (json!(1e20), "100000000000000000000"),
+            // (json!(1e21), "1e+21"),
         ] {
             let mut text = String::new();
             join_text(&value, &mut |part| text.push_str(part));
@@ -464,8 +471,14 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "lancet can't check a file with the number 2.5")]
+    fn a_number_that_is_not_an_integer_panics() {
+        join_text(&json!(["x", 2.5]), &mut |_| {});
+    }
+
+    #[test]
     fn values_join_like_javascript() {
-        let object = json!({"a": null, "b": [1, null, [2, "x"]], "c": true, "d": 5.0, "e": {}});
+        let object = json!({"a": null, "b": [1, null, [2, "x"]], "c": true, "d": 5, "e": {}});
         let Value::Object(object) = object else {
             unreachable!()
         };
