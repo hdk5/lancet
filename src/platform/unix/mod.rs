@@ -20,7 +20,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as os;
 
-pub use os::find_name;
+pub use os::join_name;
 
 /// Whether the system runs Windows programs by itself, without Wine or Proton.
 pub const RUNS_WINDOWS_PROGRAMS: bool = false;

@@ -73,8 +73,9 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 }
 
 /// Where the file or folder `name` is in `folder`, or would be created. Windows ignores case itself.
-pub fn find_name(folder: &Path, name: &str) -> PathBuf {
-    folder.join(name)
+pub fn join_name(mut folder: PathBuf, name: &str) -> PathBuf {
+    folder.push(name);
+    folder
 }
 
 /// Opens `path` with no sharing allowed, so no other process can open it while it's open.

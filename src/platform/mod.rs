@@ -17,8 +17,8 @@ use unix as os;
 use windows as os;
 
 pub use os::{
-    Process, RUNS_WINDOWS_PROGRAMS, clear_readonly, console_is_own, detach, find_name, free_space,
-    held_open, open_exclusive, requires_elevation, start_elevated, user_locale,
+    Process, RUNS_WINDOWS_PROGRAMS, clear_readonly, console_is_own, detach, free_space, held_open,
+    join_name, open_exclusive, requires_elevation, start_elevated, user_locale,
 };
 
 /// Whether the program at `exe` is running. Both paths are compared with links resolved, since a

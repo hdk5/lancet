@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::core::api::FileEntry;
 use crate::core::files::tmp_path;
 use crate::core::metadata;
-use crate::platform::find_name;
+use crate::platform::join_name;
 
 /// What's wrong with a list of the game's files: an entry of it, by its path in the list.
 #[derive(Debug)]
@@ -73,8 +73,7 @@ pub struct GameFile {
 /// would be created. The game ignores case in names, as Windows and Wine do, so whatever is there
 /// under a name that differs only in case is used, rather than having both.
 pub fn disk_path(dir: &Path, path: &str) -> PathBuf {
-    path.split('/')
-        .fold(dir.to_path_buf(), |folder, name| find_name(&folder, name))
+    path.split('/').fold(dir.to_path_buf(), join_name)
 }
 
 /// What two paths of the same file have in common, since the game ignores case in names.

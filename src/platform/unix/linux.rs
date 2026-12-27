@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 
 /// Where the file or folder `name` is in `folder`, found as Wine finds it: by its exact name, or
 /// else by one that differs only in case. If there's neither, where it would be created.
-pub fn find_name(folder: &Path, name: &str) -> PathBuf {
+pub fn join_name(folder: PathBuf, name: &str) -> PathBuf {
     let exact = folder.join(name);
     if fs::symlink_metadata(&exact).is_ok() {
         return exact;
     }
     let key = name.to_lowercase();
     let same = |found: &OsString| found.to_str().is_some_and(|n| n.to_lowercase() == key);
-    fs::read_dir(folder)
+    fs::read_dir(&folder)
         .into_iter()
         .flatten()
         .flatten()
