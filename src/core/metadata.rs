@@ -252,7 +252,7 @@ fn vc_of_object(object: &Map<String, Value>) -> String {
         if i > 0 {
             md5.update(b";");
         }
-        hash_text(&mut md5, value);
+        join_text(value, &mut |text| md5.update(text));
     }
     base64::engine::general_purpose::STANDARD.encode(md5.finalize())
 }
@@ -271,28 +271,28 @@ fn check_vc(mut object: Map<String, Value>) -> Option<Map<String, Value>> {
     (vc == vc_of_object(&object)).then_some(object)
 }
 
-/// Hashes a value as the text JavaScript's `Array.prototype.join` turns it into: `null` becomes
-/// `""`, arrays their elements joined by `,` (nested arrays the same way), objects
+/// Passes `push`, piece by piece, the text JavaScript's `Array.prototype.join` turns a value into:
+/// `null` becomes `""`, arrays their elements joined by `,` (nested arrays the same way), objects
 /// `[object Object]`.
-fn hash_text(md5: &mut Md5, value: &Value) {
+fn join_text(value: &Value, push: &mut impl FnMut(&str)) {
     match value {
         Value::Null => {}
-        Value::Bool(b) => md5.update(b.to_string()),
+        Value::Bool(b) => push(&b.to_string()),
         Value::Number(n) => match n.as_f64() {
             // JavaScript has no integer type: 1.0 is written 1.
-            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => md5.update(format!("{f:.0}")),
-            _ => md5.update(n.to_string()),
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => push(&format!("{f:.0}")),
+            _ => push(&n.to_string()),
         },
-        Value::String(s) => md5.update(s),
+        Value::String(s) => push(s),
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    md5.update(b",");
+                    push(",");
                 }
-                hash_text(md5, item);
+                join_text(item, push);
             }
         }
-        Value::Object(_) => md5.update(b"[object Object]"),
+        Value::Object(_) => push("[object Object]"),
     }
 }
 
@@ -433,6 +433,34 @@ mod tests {
         let vc = vc_of_object(&object);
         object.insert("vc".into(), vc.into());
         Value::Object(object)
+    }
+
+    /// Each expected text is what `[value].join()` gives in JavaScript.
+    #[test]
+    fn values_become_text_like_in_javascript() {
+        for (value, expected) in [
+            (json!(null), ""),
+            (json!(true), "true"),
+            (json!(false), "false"),
+            (json!(0), "0"),
+            (json!(-12), "-12"),
+            (json!(5.0), "5"),
+            (json!(-2.5), "-2.5"),
+            (json!(""), ""),
+            (json!("a,b;c \"d\""), "a,b;c \"d\""),
+            (json!("明日方舟"), "明日方舟"),
+            (json!([]), ""),
+            (json!(["-a"]), "-a"),
+            (json!(["-a", "-b"]), "-a,-b"),
+            (json!([null, null]), ","),
+            (json!([1, [2, [], [3.0, "x"]], false]), "1,2,,3,x,false"),
+            (json!({}), "[object Object]"),
+            (json!([{"a": 1}, "b"]), "[object Object],b"),
+        ] {
+            let mut text = String::new();
+            join_text(&value, &mut |part| text.push_str(part));
+            assert_eq!(text, expected, "{value}");
+        }
     }
 
     #[test]
