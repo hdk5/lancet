@@ -451,6 +451,10 @@ mod tests {
         Command::Launch { offline, how }
     }
 
+    /// Starts the game by itself, and is accepted everywhere: without `%command%`, it's refused
+    /// where the game needs Wine.
+    const ALONE: Option<&str> = Some("%command%");
+
     #[test]
     fn only_init_makes_a_new_install() {
         let parent = test_target("init").parent().unwrap().to_path_buf();
@@ -458,8 +462,8 @@ mod tests {
         let init = |given| init(Some(&dir), given, &Recorder::default());
         for command in [
             Command::Update,
-            launch_with(false, None),
-            launch_with(true, None),
+            launch_with(false, ALONE),
+            launch_with(true, ALONE),
             Command::Verify,
         ] {
             let err = run(command, Some(&dir), &Recorder::default()).unwrap_err();
@@ -503,12 +507,12 @@ mod tests {
         metadata::write_new_manifest(&dir, Server::EN).unwrap();
         let lock = InstallLock::hold(&dir).unwrap();
         let error = |command| run(command, Some(&dir), &Recorder::default()).unwrap_err();
-        for command in [Command::Update, launch_with(false, None), Command::Verify] {
+        for command in [Command::Update, launch_with(false, ALONE), Command::Verify] {
             let err = error(command);
             assert!(matches!(err, Error::Locked { .. }), "{err:?}");
         }
         // It only reads, so it gets further.
-        let err = error(launch_with(true, None));
+        let err = error(launch_with(true, ALONE));
         assert!(
             matches!(err, Error::DamagedOffline(Damage::Incomplete)),
             "{err:?}"
@@ -550,7 +554,7 @@ mod tests {
         let error = |command| run(command, Some(&dir), &Recorder::default()).unwrap_err();
 
         let mut game = start_stand_in(&dir.join("Arknights.exe"));
-        let starting = [launch_with(false, None), launch_with(true, None)].map(error);
+        let starting = [launch_with(false, ALONE), launch_with(true, ALONE)].map(error);
         let writing = [Command::Update, Command::Verify].map(error);
         let status = find_target(Some(&dir));
         game.kill().unwrap();

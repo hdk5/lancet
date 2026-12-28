@@ -41,7 +41,7 @@ lancet runs in a terminal and works on the folder you're in, like git or cargo.
 3. In a terminal in that folder, run `./lancet init`.
 4. Put [arknights-ge-proton.sh](examples/linux/arknights-ge-proton.sh) in the same folder, make it executable too, and run `./arknights-ge-proton.sh`. It downloads the game, then starts it. Add it only after `init`, which needs a folder without other files.
 
-`./lancet launch` without a script usually can't start the game there. [Linux](#linux) has more about this and the other ways to run it.
+`./lancet launch` without a script doesn't start the game there. [Linux](#linux) has more about this and the other ways to run it.
 
 `init` picks the server by your system language; add `--server en`, `jp` or `kr` to choose it yourself. It downloads nothing yet: the first `launch` does, after showing how much, without asking. To download the game without starting it, use `lancet update`.
 
@@ -125,6 +125,8 @@ Without `%command%`, the words go after the game's own arguments:
 lancet launch --commandline "-popupwindow"
 ```
 
+That's for Windows. [On Linux](#linux), `%command%` is required.
+
 As in Steam, `%command%` is replaced as text, wherever it is. It becomes the game's path and arguments, each in double quotes. So it also works inside a word or a quoted argument, for wrappers that take a whole command as one argument:
 
 ```
@@ -147,7 +149,7 @@ In a `.bat` file, double the percent signs, as in `--commandline "wrapper %%comm
 
 ## Linux
 
-The game is a Windows program, so it needs Wine or Proton. lancet doesn't pick one for you: you pass it with `--commandline`. Without it, lancet runs the `.exe` directly, which works only if your system is set up to open `.exe` files with Wine.
+The game is a Windows program, so it needs Wine or Proton. lancet doesn't pick one for you: you pass it with `--commandline`. That's required on Linux, with `%command%` in it: without it, `lancet launch` stops before downloading anything.
 
 [examples/linux](examples/linux) has a script for each of these ways to run it. After `lancet init`, put the script next to `lancet` in the game's folder, make it executable with `chmod +x`, and run it instead of `lancet launch`: it passes its arguments on, as in `./arknights-ge-proton.sh --offline`.
 

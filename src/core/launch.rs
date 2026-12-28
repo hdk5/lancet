@@ -22,6 +22,9 @@ pub enum CommandlineError {
     UnclosedQuote,
     /// The game's path, this one, has to go into it but isn't valid Unicode.
     NotUnicode(PathBuf),
+    /// It would start the game by itself, on a system that doesn't run Windows programs without
+    /// Wine or Proton.
+    NeedsWine,
 }
 
 /// How to start the game.
@@ -51,7 +54,6 @@ pub fn launch(
     let (program, args) = argv.split_first().expect("at least the game's path");
     let cant_start = |error| Error::Start {
         program: program.clone(),
-        needs_wine: how.commandline.is_none() && !platform::RUNS_WINDOWS_PROGRAMS,
         error,
     };
     let mut command = std::process::Command::new(program);
@@ -154,11 +156,16 @@ fn launch_argv(
         .collect())
 }
 
-/// Checks that a command line can be split into words, so a mistake in it shows before an install
-/// or update rather than after. It's checked with the install folder `dir` in it, since a quote in
-/// the folder's name can matter too; the executable's name may not be known yet.
+/// Checks that a command line can be split into words, and has the game's command in it for Wine or
+/// Proton where they're needed, so a mistake in it shows before an install or update rather than
+/// after. It's checked with the install folder `dir` in it, since a quote in the folder's name can
+/// matter too; the executable's name may not be known yet.
 pub fn check_commandline(dir: &Path, commandline: &str) -> Result<(), CommandlineError> {
-    launch_argv(&dir.join("game.exe"), &[], commandline).map(drop)
+    launch_argv(&dir.join("game.exe"), &[], commandline)?;
+    if !platform::RUNS_WINDOWS_PROGRAMS && !commandline.contains(COMMAND) {
+        return Err(CommandlineError::NeedsWine);
+    }
+    Ok(())
 }
 
 /// `word` in double quotes, so [`split_words`] gives it back whole. A double quote in it is
@@ -271,16 +278,7 @@ mod tests {
             "{err:?}"
         );
         let err = launch(&dir, "Missing", &[], detached(None), &Recorder::default()).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                Error::Start {
-                    needs_wine: false,
-                    ..
-                }
-            ),
-            "{err:?}"
-        );
+        assert!(matches!(err, Error::Start { .. }), "{err:?}");
 
         // Through a command line: words after the params, or around %command%.
         launch(
@@ -462,6 +460,14 @@ mod tests {
             ("/it's", "sh -c 'gamemoderun %command%'"),
         ] {
             assert_eq!(check(dir, bad), Err(CommandlineError::UnclosedQuote));
+        }
+        // Without %command%, the game is started by itself, which only Windows can do.
+        let alone = match cfg!(windows) {
+            true => Ok(()),
+            false => Err(CommandlineError::NeedsWine),
+        };
+        for cmd in ["", "-popupwindow"] {
+            assert_eq!(check("/games", cmd), alone);
         }
     }
 }

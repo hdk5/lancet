@@ -349,19 +349,16 @@ pub fn error(e: &Error) -> String {
             "the game's path, {}, isn't valid Unicode, so it can't go into --commandline",
             exe.display()
         ),
-        Error::Start {
-            program,
-            needs_wine,
-            error,
-        } => {
-            let (program, error) = (program.to_string_lossy(), with_sources(error));
-            match needs_wine {
-                true => format!(
-                    "can't start {program}; to start it through Wine or Proton, use --commandline: {error}"
-                ),
-                false => format!("can't start {program}: {error}"),
-            }
+        Error::Commandline(CommandlineError::NeedsWine) => {
+            "the game needs Wine or Proton: start it through one with --commandline, \
+             as in \"umu-run %command%\""
+                .into()
         }
+        Error::Start { program, error } => format!(
+            "can't start {}: {}",
+            program.to_string_lossy(),
+            with_sources(error)
+        ),
         Error::Watch { name, error } => {
             format!("can't tell whether {name} runs: {}", with_sources(error))
         }
@@ -602,22 +599,6 @@ mod tests {
         let shown = command_line(&words.map(OsString::from));
         assert!(shown.starts_with("sh -c "), "quoted only when needed");
         assert_eq!(split_words(&shown).unwrap(), words);
-    }
-
-    #[test]
-    fn wine_hint() {
-        let start = |needs_wine| {
-            error(&Error::Start {
-                program: "Arknights.exe".into(),
-                needs_wine,
-                error: io::Error::other("no"),
-            })
-        };
-        assert_eq!(start(false), "can't start Arknights.exe: no");
-        assert_eq!(
-            start(true),
-            "can't start Arknights.exe; to start it through Wine or Proton, use --commandline: no"
-        );
     }
 
     #[test]

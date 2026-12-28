@@ -71,7 +71,8 @@ pub enum Command {
                 "How to start the game, like Steam's launch options: {LITERAL}%command%{LITERAL:#} \
                  stands for the game and its params, as in \
                  \"{LITERAL}umu-run %command%{LITERAL:#}\"; \
-                 without it, the words go after the game's params"
+                 without it, the words go after the game's params. On Linux, it's required, for Wine or \
+                 Proton"
             )
         )]
         commandline: Option<String>,

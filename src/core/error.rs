@@ -62,13 +62,8 @@ pub enum Error {
     Downloads(Vec<FailedDownload>),
     /// The command line to start the game with is no good.
     Commandline(CommandlineError),
-    /// The game, or the program in the command line for it, can't be started. `needs_wine`: it was
-    /// the game itself, on a system that doesn't run Windows programs without Wine or Proton.
-    Start {
-        program: OsString,
-        needs_wine: bool,
-        error: io::Error,
-    },
+    /// The game, or the program in the command line for it, can't be started.
+    Start { program: OsString, error: io::Error },
     /// The game was started, but it can't be told whether it still runs.
     Watch { name: String, error: io::Error },
     /// The game exited with an error; `at_once` if that was right after its start.

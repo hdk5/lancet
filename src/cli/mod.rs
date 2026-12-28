@@ -97,8 +97,8 @@ fn status(path: Option<&Path>, console: &Console) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether the options given are to blame for `e`: a bad `--commandline`, or a `--server` that
-/// isn't the install's.
+/// Whether the options given are to blame for `e`: a bad or missing `--commandline`, or a
+/// `--server` that isn't the install's.
 fn is_usage(e: &Error) -> bool {
     matches!(e, Error::Commandline(_) | Error::WrongServer { .. })
 }
