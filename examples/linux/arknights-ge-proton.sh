@@ -5,4 +5,4 @@
 # it executable: chmod +x arknights-ge-proton.sh
 # Arguments go to lancet launch, for example: ./arknights-ge-proton.sh --offline
 
-cd "$(dirname "$0")" && exec ./lancet launch --commandline "env WINEPREFIX=\"$HOME/.arknights\" GAMEID=0 PROTONPATH=GE-Proton umu-run %command%" "$@"
+cd "$(dirname "$0")" && exec ./lancet launch "$@" -- env WINEPREFIX="$HOME/.arknights" GAMEID=0 PROTONPATH=GE-Proton umu-run %command%

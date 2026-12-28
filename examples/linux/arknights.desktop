@@ -4,7 +4,7 @@
 #
 # There's no shell here, so the path must be absolute: ~ and $HOME don't work.
 # To start lancet launch itself instead of a script, also add Path=, the game's
-# folder, and write each % in its --commandline as %%.
+# folder, and write %command% as %%command%%.
 
 [Desktop Entry]
 Type=Application

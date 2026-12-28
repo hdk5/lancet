@@ -28,7 +28,7 @@ pub use api::{FeedError, ReplyProblem, RequestError};
 pub use download::DownloadError;
 pub use error::{Error, FileAction, FileError, FileList};
 pub use install::{Install, init};
-pub use launch::{CommandlineError, quote_word};
+pub use launch::CommandlineError;
 pub use metadata::MANIFEST_FILE;
 pub use plan::{Damage, EntryProblem, FileListError, PathProblem};
 pub use report::{DownloadSize, Event, Progress, Report};
@@ -36,4 +36,4 @@ pub use server::Server;
 
 // Needed by name only in the interface's tests so far.
 #[cfg(test)]
-pub use {download::FailedDownload, launch::split_words, metadata::Installed};
+pub use {download::FailedDownload, metadata::Installed};

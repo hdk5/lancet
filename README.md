@@ -114,47 +114,41 @@ Options for one command:
 |---|---|
 | `init --server <en\|jp\|kr>` | The server of a new install, instead of going by the system language |
 | `launch --offline` | Don't go online (above) |
-| `launch --commandline <command>` | How to start the game, like Steam's launch options (below) |
+| `launch -- <command>` | How to start the game (below) |
 
-### `--commandline`
+### How to start the game
 
-It works like Steam's launch options. `%command%` stands for the game and its arguments, so a wrapper goes before it:
-
-```
-lancet launch --commandline "umu-run %command%"
-```
-
-Without `%command%`, the words go after the game's own arguments:
+After `--`, you can give the command to start the game with. `%command%` in it stands for the game and its arguments, so a wrapper goes before it:
 
 ```
-lancet launch --commandline "-popupwindow"
+lancet launch -- umu-run %command%
 ```
 
-That's for Windows. [On Linux](#linux), `%command%` is required.
-
-As in Steam, `%command%` is replaced as text, wherever it is. It becomes the game's path and arguments, each in double quotes. So it also works inside a word or a quoted argument, for wrappers that take a whole command as one argument:
+More arguments for the game go after it:
 
 ```
-lancet launch --commandline "sh -c 'gamemoderun %command%'"
+lancet launch -- %command% -popupwindow
 ```
 
-Because the quotes are added for you, don't put `%command%` in double quotes yourself: the quotes would double up and a path with spaces would split.
+On Windows, you need this only for such cases. [On Linux](#linux), the game always needs a wrapper.
 
-Then the line is split into words at spaces, and quotes keep spaces inside one. Backslashes are plain characters, so Windows paths need no escaping.
+Your shell splits the words, so quote them as for any other command. `%command%` has to be there, as a word of its own: lancet doesn't replace it inside another one.
 
-There's no shell, on Linux either, where Steam does use one. So launch options written for Steam on Linux may need a change:
+lancet starts the wrapper directly, not in a shell. For what only a shell can do, start one yourself. On Linux, `"$@"` is then the game and its arguments:
 
-- **Variables:** `VAR=value` in front doesn't set anything, so put `env` before it: `env VAR=value wrapper %command%`.
-- **`%command%` inside double quotes**, as in `bash -c "wrapper %command%"`: use single quotes instead, `bash -c 'wrapper %command%'`. Steam on Linux puts the game's path in single quotes, lancet in double ones.
-- **Anything else a shell does**, such as `$VAR`, `;`, `&&` or a `#` comment: start a shell yourself, with the line in single quotes: `sh -c 'first-command; wrapper %command%'`.
+```sh
+lancet launch -- sh -c 'first-command; wrapper "$@"' sh %command%
+```
+
+To set variables for the game alone, use `env`: `lancet launch -- env VAR=value wrapper %command%`.
 
 The wrapper runs in the game's folder. Give its full path, or just its name if it's in `PATH`: a relative path starts from the folder lancet was started in on Windows, but from the game's folder on Linux.
 
-In a `.bat` file, double the percent signs, as in `--commandline "wrapper %%command%%"`. Windows takes `%command%` there for a variable of its own and removes it, so lancet would start the game without the wrapper.
+In a `.bat` file, double the percent signs, as in `lancet launch -- wrapper %%command%%`. Windows takes `%command%` there for a variable of its own and removes it.
 
 ## Linux
 
-The game is a Windows program, so it needs Wine or Proton. lancet doesn't pick one for you: you pass it with `--commandline`. That's required on Linux, with `%command%` in it: without it, `lancet launch` stops before downloading anything.
+The game is a Windows program, so it needs Wine or Proton. lancet doesn't pick one for you: you give the command to start it with [after `--`](#how-to-start-the-game). That's required on Linux: without it, `lancet launch` stops before downloading anything.
 
 [examples/linux](examples/linux) has a script for each of these ways to run it. After `lancet init`, put the script next to `lancet` in the game's folder, make it executable with `chmod +x`, and run it instead of `lancet launch`: it passes its arguments on, as in `./arknights-ge-proton.sh --offline`.
 
@@ -162,7 +156,7 @@ The game is a Windows program, so it needs Wine or Proton. lancet doesn't pick o
 - **umu-launcher with [DWProton](https://dawn.wine/dawn-winery/dwproton)**, if you already have it for other gacha games: [arknights-dwproton.sh](examples/linux/arknights-dwproton.sh). umu doesn't download DWProton: the script uses the most recently built one in the folders Steam keeps compatibility tools in, native, Flatpak or system-wide, or the one you set as `proton` in it. It has no fixes of its own for Arknights yet, so it's there to save you a second Proton, not because it runs the game better.
 - **Wine** from your distribution: [arknights-wine.sh](examples/linux/arknights-wine.sh).
 
-Any other Wine or Proton setup works too: each script is only `lancet launch` with a `--commandline`.
+Any other Wine or Proton setup works too: each script is only `lancet launch` with a command after `--`.
 
 With umu, run the script from a terminal the first time. Before the game starts, umu downloads the Steam Runtime (and GE-Proton), which takes a few minutes, and in a terminal you see the downloads and Wine's output. Started from a [launcher](#launchers), lancet's window closes a few seconds after umu starts, and nothing shows until the game appears.
 
@@ -170,7 +164,7 @@ lancet won't start a game that's already running, or change its files, and it ca
 
 ## Launchers
 
-Double-clicking lancet itself only shows its help. To start the game with a double-click, make a launcher that runs `lancet launch`, with the options you always use, such as the `--commandline` Linux needs.
+Double-clicking lancet itself only shows its help. To start the game with a double-click, make a launcher that runs `lancet launch`, with what you always add to it, such as the command Linux needs.
 
 A launcher should give lancet a window of its own: the window then closes when the game starts and stays open after an error. If it shares a window with something else, such as a shell or a `.bat` file, lancet can't tell it from a terminal and keeps it open until the game exits.
 

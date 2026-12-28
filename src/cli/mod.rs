@@ -78,7 +78,7 @@ fn run(args: Args, console: &Console) -> Result<(), Error> {
             // lancet exits, as from a shortcut, so it only watches for an immediate failure.
             let shared = io::stdin().is_terminal() && !platform::console_is_own();
             let detach = !shared;
-            let game = open()?.launch(offline, commandline.as_deref(), detach, console)?;
+            let game = open()?.launch(offline, &commandline, detach, console)?;
             game.wait(detach.then_some(LAUNCH_WAIT))
         }
         Command::Verify => open()?.verify(console),
@@ -159,8 +159,8 @@ fn status(install: &Install, console: &Console) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether the options given are to blame for `e`: a bad or missing `--commandline`, or a
-/// `--server` that isn't the install's.
+/// Whether the options given are to blame for `e`: a command line that is no good for the game, or
+/// a `--server` that isn't the install's.
 fn is_usage(e: &Error) -> bool {
     matches!(e, Error::Commandline(_) | Error::WrongServer { .. })
 }
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn usage_errors() {
-        assert!(is_usage(&CommandlineError::UnclosedQuote.into()));
+        assert!(is_usage(&CommandlineError::NeedsWine.into()));
         assert!(is_usage(&Error::WrongServer {
             dir: "x".into(),
             installed: Server::JP,

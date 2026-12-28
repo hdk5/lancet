@@ -14,7 +14,7 @@ use super::ServerSource;
 use crate::core::{
     CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FeedError,
     FileAction, FileError, FileList, FileListError, Install, MANIFEST_FILE, PathProblem,
-    ReplyProblem, RequestError, Server, quote_word,
+    ReplyProblem, RequestError, Server,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -346,16 +346,14 @@ pub fn error(e: &Error) -> String {
                 list.join("\n")
             )
         }
-        Error::Commandline(CommandlineError::UnclosedQuote) => {
-            "--commandline has an unclosed quote".into()
-        }
-        Error::Commandline(CommandlineError::NotUnicode(exe)) => format!(
-            "the game's path, {}, isn't valid Unicode, so it can't go into --commandline",
-            exe.display()
-        ),
         Error::Commandline(CommandlineError::NeedsWine) => {
-            "the game needs Wine or Proton: start it through one with --commandline, \
-             as in \"umu-run %command%\""
+            "the game needs Wine or Proton: start it through one, \
+             as in `lancet launch -- umu-run %command%`"
+                .into()
+        }
+        Error::Commandline(CommandlineError::NoCommand) => {
+            "there's no %command% after `--`: as a word of its own, it stands for the game, \
+             as in `lancet launch -- umu-run %command%`"
                 .into()
         }
         Error::Start { program, error } => format!(
@@ -552,17 +550,15 @@ fn with_sources(e: &dyn std::error::Error) -> String {
     text
 }
 
-/// A command as it could be typed into `--commandline`: words quoted only when they need to be.
+/// A command to read, with quotes around the words that need them to be told apart.
 fn command_line(command: &[OsString]) -> String {
     let words: Vec<String> = command
         .iter()
         .map(|word| {
             let word = word.to_string_lossy();
-            let special = |c: char| c.is_whitespace() || c == '"' || c == '\'';
-            if word.is_empty() || word.contains(special) {
-                quote_word(&word)
-            } else {
-                word.into_owned()
+            match word.is_empty() || word.contains(char::is_whitespace) {
+                true => format!("\"{word}\""),
+                false => word.into_owned(),
             }
         })
         .collect();
@@ -577,7 +573,7 @@ mod tests {
 
     use ureq::http::StatusCode;
 
-    use crate::core::{FailedDownload, Installed, split_words};
+    use crate::core::{FailedDownload, Installed};
 
     #[test]
     fn plain_progress() {
@@ -598,11 +594,10 @@ mod tests {
     }
 
     #[test]
-    fn commands_can_be_typed_back() {
-        let words = ["sh", "-c", r#"printf "%s" "/a b/x.exe""#, "", "it's"];
+    fn command_lines() {
+        let words = ["umu-run", "/my games/x.exe", "", "-a=b"];
         let shown = command_line(&words.map(OsString::from));
-        assert!(shown.starts_with("sh -c "), "quoted only when needed");
-        assert_eq!(split_words(&shown).unwrap(), words);
+        assert_eq!(shown, r#"umu-run "/my games/x.exe" "" -a=b"#);
     }
 
     #[test]

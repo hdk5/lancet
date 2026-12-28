@@ -1,5 +1,6 @@
 //! The command line: its options, commands and help.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::builder::styling::{AnsiColor, Style, Styles};
@@ -64,18 +65,16 @@ pub enum Command {
         #[arg(long)]
         offline: bool,
         #[arg(
-            long,
+            last = true,
             value_name = "COMMAND",
-            allow_hyphen_values = true,
             help = format!(
-                "How to start the game, like Steam's launch options: {LITERAL}%command%{LITERAL:#} \
-                 stands for the game and its params, as in \
-                 \"{LITERAL}umu-run %command%{LITERAL:#}\"; \
-                 without it, the words go after the game's params. On Linux, it's required, for Wine or \
-                 Proton"
+                "The command to start the game with, for a wrapper or more params: \
+                 {LITERAL}%command%{LITERAL:#} in it stands for the game and its params, as in \
+                 {LITERAL}lancet launch -- umu-run %command%{LITERAL:#}. On Linux, it's required, \
+                 for Wine or Proton"
             )
         )]
-        commandline: Option<String>,
+        commandline: Vec<OsString>,
     },
     /// Check every file's checksum and re-download damaged ones, updating an outdated install
     Verify,
@@ -125,10 +124,13 @@ mod tests {
             parse(&["launch", "--offline"]),
             Ok(Command::Launch { offline: true, .. })
         ));
+        // Everything after `--` is for the game, even what looks like lancet's options.
+        let words = ["--", "umu-run", "%command%", "--offline", "-v"];
         assert!(matches!(
-            parse(&["launch", "--commandline", "-popupwindow"]),
-            Ok(Command::Launch { commandline: Some(words), .. }) if words == "-popupwindow"
+            parse(&[&["launch"], &words[..]].concat()),
+            Ok(Command::Launch { offline: false, commandline }) if commandline == words[1..]
         ));
+        assert!(parse(&["launch", "umu-run", "%command%"]).is_err());
         for argv in [["--path", "x", "status"], ["status", "--path", "x"]] {
             assert!(matches!(parse(&argv), Ok(Command::Status)));
         }

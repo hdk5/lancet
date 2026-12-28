@@ -4,4 +4,4 @@
 # it executable: chmod +x arknights-wine.sh
 # Arguments go to lancet launch, for example: ./arknights-wine.sh --offline
 
-cd "$(dirname "$0")" && exec ./lancet launch --commandline "env WINEPREFIX=\"$HOME/.arknights\" wine %command%" "$@"
+cd "$(dirname "$0")" && exec ./lancet launch "$@" -- env WINEPREFIX="$HOME/.arknights" wine %command%

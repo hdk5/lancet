@@ -1,6 +1,7 @@
 //! What can be done with an install: updating and verifying it, starting the game, and asking for
 //! the latest version.
 
+use std::ffi::OsString;
 use std::path::Path;
 
 use crate::core::api::{Api, GameConfig, Release};
@@ -36,17 +37,18 @@ impl Install {
     /// Does what [`update`](Self::update) does, then starts the game. If the server can't be
     /// reached, or with `offline`, which never contacts it, a good install is started as it is.
     /// Unless `offline`, the install stays locked until the game returned is dropped.
-    /// `commandline` is one for the game, like Steam's launch options; where the game needs Wine or
-    /// Proton, it has to start it through them. With `detach`, the game is kept apart from this
-    /// program and its terminal, so that it goes on when they close.
+    /// `commandline` is the command to start the game with, in which the word `%command%` stands for
+    /// the game and its params. Empty, it starts the game by itself, which isn't possible where the
+    /// game needs Wine or Proton. With `detach`, the game is kept apart from this program and its
+    /// terminal, so that it goes on when they close.
     pub fn launch(
         self,
         offline: bool,
-        commandline: Option<&str>,
+        commandline: &[OsString],
         detach: bool,
         report: &dyn Report,
     ) -> Result<Game> {
-        check_commandline(&self.dir, commandline.unwrap_or_default())?;
+        check_commandline(commandline)?;
         if self.is_running() {
             return Err(Error::AlreadyRunning);
         }
@@ -395,9 +397,11 @@ mod tests {
         test_server, test_target,
     };
 
-    /// Starts the game by itself, and is accepted everywhere: without `%command%`, it's refused
-    /// where the game needs Wine.
-    const ALONE: Option<&str> = Some("%command%");
+    /// Starts the game by itself, and is accepted everywhere: an empty one is refused where the game
+    /// needs Wine.
+    fn alone() -> [OsString; 1] {
+        ["%command%".into()]
+    }
 
     #[test]
     fn a_locked_install_is_left_alone() {
@@ -408,13 +412,13 @@ mod tests {
         let quiet = Recorder::default();
         for result in [
             open().update(&quiet),
-            open().launch(false, ALONE, true, &quiet).map(drop),
+            open().launch(false, &alone(), true, &quiet).map(drop),
             open().verify(&quiet),
         ] {
             assert!(matches!(result, Err(Error::Locked { .. })), "{result:?}");
         }
         // It only reads, so it gets further.
-        let result = open().launch(true, ALONE, true, &quiet);
+        let result = open().launch(true, &alone(), true, &quiet);
         assert!(
             matches!(result, Err(Error::DamagedOffline(Damage::Incomplete))),
             "{result:?}"
@@ -430,15 +434,19 @@ mod tests {
             .unwrap()
             .to_path_buf();
         metadata::write_config(&dir, Server::EN, &test_game()).unwrap();
-        let unclosed = Some("\"umu-run %command%");
-        let install = Install::open(&dir).unwrap();
-        let err = install
-            .launch(false, unclosed, true, &Recorder::default())
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Commandline(CommandlineError::UnclosedQuote)),
-            "{err:?}"
-        );
+        for offline in [false, true] {
+            let install = Install::open(&dir).unwrap();
+            let result = install.launch(
+                offline,
+                &["umu-run %command%".into()],
+                true,
+                &Recorder::default(),
+            );
+            assert!(
+                matches!(result, Err(Error::Commandline(CommandlineError::NoCommand))),
+                "{result:?}"
+            );
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -450,7 +458,7 @@ mod tests {
         let quiet = Recorder::default();
 
         let mut game = start_stand_in(&dir.join("Arknights.exe"));
-        let starting = [false, true].map(|offline| open().launch(offline, ALONE, true, &quiet));
+        let starting = [false, true].map(|offline| open().launch(offline, &alone(), true, &quiet));
         let writing = [open().update(&quiet), open().verify(&quiet)];
         game.kill().unwrap();
         game.wait().unwrap();
