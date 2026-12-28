@@ -4,6 +4,11 @@ A small command-line launcher and updater for the Arknights PC client, for the E
 
 lancet is an unofficial tool, not made or endorsed by Yostar or Hypergryph.
 
+> [!WARNING]
+> lancet is in active development. Anything about its interface, such as its commands, options and output, may change at any time.
+>
+> AI is heavily involved in its development, under human supervision.
+
 ## Getting it
 
 Download from the [Releases page](https://github.com/hdk5/lancet/releases/latest):
