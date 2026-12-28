@@ -4,8 +4,9 @@
 //! [`init`] starts a new install, and [`Install::open`] opens one that's there, which can then be
 //! updated, verified or launched. That tells a [`Report`] what happens, as [`Event`]s and
 //! [`Progress`], and returns an [`Error`] if it fails. [`Install::latest`] answers what the server
-//! has. All of these carry facts rather than text: wording them is up to the interface. The modules
-//! are private, so what's listed here is all an interface can use.
+//! has. All of these carry facts rather than text: wording them is up to the interface. So is
+//! choosing the folder and the server. The modules are private, so what's listed here is all an
+//! interface can use.
 
 mod api;
 mod commands;
@@ -26,7 +27,7 @@ mod test_util;
 pub use api::{FeedError, ReplyProblem, RequestError};
 pub use download::DownloadError;
 pub use error::{Error, FileAction, FileError, FileList};
-pub use install::{Install, ServerSource, init};
+pub use install::{Install, init};
 pub use launch::{CommandlineError, quote_word};
 pub use metadata::MANIFEST_FILE;
 pub use plan::{Damage, EntryProblem, FileListError, PathProblem};

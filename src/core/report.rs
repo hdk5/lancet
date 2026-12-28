@@ -2,31 +2,16 @@
 //! them to show, and how.
 
 use std::ffi::OsString;
-use std::path::Path;
 use std::time::Duration;
 
 use crate::core::api::{FeedError, RequestError};
 use crate::core::download::DownloadError;
 use crate::core::error::Error;
-use crate::core::install::{Install, ServerSource};
 use crate::core::plan::Damage;
 use crate::core::server::Server;
 
 /// Something that happened, or is about to.
 pub enum Event<'a> {
-    /// A new install was started in `dir`, for this server, chosen because of `source`. Nothing is
-    /// downloaded yet. `new_folder`: `dir` didn't exist before.
-    Initialized {
-        server: &'a Server,
-        source: &'a ServerSource,
-        dir: &'a Path,
-        new_folder: bool,
-    },
-    /// There's an install already, so no new one was started.
-    AlreadyInitialized {
-        install: &'a Install,
-    },
-
     /// The official launcher's version, sent in requests, was read from its feed at `url`.
     LauncherVersion {
         version: &'a str,

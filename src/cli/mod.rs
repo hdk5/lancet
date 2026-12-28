@@ -8,11 +8,12 @@ mod text;
 
 use std::io::{self, IsTerminal};
 use std::panic;
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::core::{self, Error, Install};
+use crate::core::{self, Error, Install, Server};
 use crate::platform;
 use args::{Args, Command};
 use console::Console;
@@ -62,7 +63,7 @@ fn run(args: Args, console: &Console) -> Result<(), Error> {
         Ok(install)
     };
     match args.command {
-        Command::Init { server } => core::init(&dir, server, console),
+        Command::Init { server } => init(&dir, server, console),
         Command::Update => open()?.update(console),
         Command::Launch {
             offline,
@@ -76,6 +77,61 @@ fn run(args: Args, console: &Console) -> Result<(), Error> {
         Command::Verify => open()?.verify(console),
         Command::Status => status(&Install::open(&dir)?, console),
     }
+}
+
+/// The server chosen for a new install.
+struct ChosenServer {
+    server: &'static Server,
+    source: ServerSource,
+}
+
+/// Why a server was chosen for a new install.
+#[derive(PartialEq, Eq, Debug)]
+enum ServerSource {
+    /// It was given as an option.
+    Given,
+    /// It's the one for this locale of the user's.
+    Locale(String),
+    /// Nothing says which one.
+    Default,
+}
+
+/// Chooses the server for a new install: the one `given` as an option, or else the one for the
+/// user's `locale`.
+fn choose_server(given: Option<&'static Server>, locale: Option<String>) -> ChosenServer {
+    match (given, locale) {
+        (Some(server), _) => ChosenServer {
+            server,
+            source: ServerSource::Given,
+        },
+        (None, Some(locale)) => ChosenServer {
+            server: Server::for_locale(&locale),
+            source: ServerSource::Locale(locale),
+        },
+        (None, None) => ChosenServer {
+            server: Server::EN,
+            source: ServerSource::Default,
+        },
+    }
+}
+
+/// Starts a new install in `dir`, or says that there's one already.
+fn init(dir: &Path, given: Option<&'static Server>, console: &Console) -> Result<(), Error> {
+    match Install::open(dir) {
+        Ok(install) => {
+            // Only checks that it's of the server given.
+            let install = core::init(dir, given.unwrap_or(install.server))?;
+            console.status(&text::already_initialized(&install));
+            return Ok(());
+        }
+        Err(Error::NotInstalled { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    let chosen = choose_server(given, platform::user_locale());
+    let new_folder = !dir.exists();
+    let install = core::init(dir, chosen.server)?;
+    console.status(&text::initialized(&install, &chosen.source, new_folder));
+    Ok(())
 }
 
 /// Shows the status, each part as soon as it's known: what needs the server can take a while. A
@@ -106,7 +162,24 @@ fn is_usage(e: &Error) -> bool {
 mod tests {
     use super::*;
 
-    use crate::core::{CommandlineError, Server};
+    use crate::core::CommandlineError;
+
+    #[test]
+    fn servers_for_new_installs() {
+        let choose = |given, locale: Option<&str>| {
+            let chosen = choose_server(given, locale.map(Into::into));
+            (chosen.server, chosen.source)
+        };
+        assert_eq!(choose(None, None), (Server::EN, ServerSource::Default));
+        assert_eq!(
+            choose(None, Some("ja-JP")),
+            (Server::JP, ServerSource::Locale("ja-JP".into()))
+        );
+        assert_eq!(
+            choose(Some(Server::KR), Some("ja-JP")),
+            (Server::KR, ServerSource::Given)
+        );
+    }
 
     #[test]
     fn usage_errors() {
@@ -114,7 +187,7 @@ mod tests {
         assert!(is_usage(&Error::WrongServer {
             dir: "x".into(),
             installed: Server::JP,
-            given: Server::EN,
+            wanted: Server::EN,
         }));
         assert!(!is_usage(&Error::GameRunning));
         assert!(!is_usage(&Error::NotInstalled { dir: "x".into() }));

@@ -7,24 +7,11 @@ use std::path::{Path, PathBuf};
 use crate::core::error::{Error, FileAction, Result, file_error};
 use crate::core::lock::{InstallLock, LOCK_FILE};
 use crate::core::metadata::{self, Installed};
-use crate::core::report::{Event, Report};
 use crate::core::server::Server;
-use crate::platform;
 
 /// Files that don't count when deciding whether a folder is empty, in
 /// lowercase.
 const IGNORED_FILES: [&str; 4] = ["desktop.ini", "thumbs.db", ".ds_store", LOCK_FILE];
-
-/// Why a server was chosen for a new install.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ServerSource {
-    /// It was given as an option.
-    Given,
-    /// It's the one for this locale of the user's.
-    Locale(String),
-    /// Nothing says which one.
-    Default,
-}
 
 /// The install in a folder, as its metadata described it when it was opened. What changes it or
 /// starts the game takes it by value, since it's out of date after that: open it again, and only
@@ -62,25 +49,19 @@ impl Install {
     }
 }
 
-/// Starts a new install in `dir`, without downloading anything or making any request: writes which
-/// server it's for, the one `given` as an option or the one for the user's locale. `dir` must be
-/// missing, or empty apart from the ignored files and lancet's own executable, which may sit in the
-/// folder it installs into. An install that's already there is left alone, but it must be of the
-/// server given.
-pub fn init(dir: &Path, given: Option<&'static Server>, report: &dyn Report) -> Result<()> {
+/// Starts a new install of `server` in `dir`, without downloading anything or making any request:
+/// writes which server it's for. `dir` must be missing, or empty apart from the ignored files and
+/// lancet's own executable, which may sit in the folder it installs into. An install that's already
+/// there is left alone, but it must be of this server. Returns the install.
+pub fn init(dir: &Path, server: &'static Server) -> Result<Install> {
     let dir = match Install::open(dir) {
+        Ok(install) if install.server == server => return Ok(install),
         Ok(install) => {
-            if let Some(given) = given
-                && given != install.server
-            {
-                return Err(Error::WrongServer {
-                    dir: install.dir,
-                    installed: install.server,
-                    given,
-                });
-            }
-            report.event(Event::AlreadyInitialized { install: &install });
-            return Ok(());
+            return Err(Error::WrongServer {
+                dir: install.dir,
+                installed: install.server,
+                wanted: server,
+            });
         }
         Err(Error::NotInstalled { dir }) => dir,
         Err(e) => return Err(e),
@@ -89,31 +70,14 @@ pub fn init(dir: &Path, given: Option<&'static Server>, report: &dyn Report) -> 
     if !is_empty_dir(&dir, exe.as_deref())? {
         return Err(Error::FolderInUse { dir });
     }
-    let (server, source) = choose_server(given, platform::user_locale());
-    let new_folder = !dir.exists();
     fs::create_dir_all(&dir).map_err(file_error(FileAction::Create, &dir))?;
     let _lock = InstallLock::hold(&dir)?;
     metadata::write_new_manifest(&dir, server)?;
-    report.event(Event::Initialized {
+    Ok(Install {
+        dir,
         server,
-        source: &source,
-        dir: &dir,
-        new_folder,
-    });
-    Ok(())
-}
-
-/// The server for a new install, and why: the one `given` as an option, or else the one for the
-/// user's `locale`.
-pub fn choose_server(
-    given: Option<&'static Server>,
-    locale: Option<String>,
-) -> (&'static Server, ServerSource) {
-    match (given, locale) {
-        (Some(server), _) => (server, ServerSource::Given),
-        (None, Some(locale)) => (Server::for_locale(&locale), ServerSource::Locale(locale)),
-        (None, None) => (Server::EN, ServerSource::Default),
-    }
+        installed: None,
+    })
 }
 
 /// Whether `dir` is missing or holds nothing but the ignored files and the executable `exe`.
@@ -139,7 +103,7 @@ fn is_empty_dir(dir: &Path, exe: Option<&Path>) -> Result<bool> {
 mod tests {
     use super::*;
 
-    use crate::core::test_util::{Recorder, test_game, test_target};
+    use crate::core::test_util::{test_game, test_target};
 
     #[test]
     fn relative_folders() {
@@ -154,20 +118,6 @@ mod tests {
     }
 
     #[test]
-    fn servers_for_new_installs() {
-        let choose = |given, locale: Option<&str>| choose_server(given, locale.map(Into::into));
-        assert_eq!(choose(None, None), (Server::EN, ServerSource::Default));
-        assert_eq!(
-            choose(None, Some("ja-JP")),
-            (Server::JP, ServerSource::Locale("ja-JP".into()))
-        );
-        assert_eq!(
-            choose(Some(Server::KR), Some("ja-JP")),
-            (Server::KR, ServerSource::Given)
-        );
-    }
-
-    #[test]
     fn new_installs() {
         let parent = test_target("init").parent().unwrap().to_path_buf();
         let dir = parent.join("new");
@@ -178,24 +128,23 @@ mod tests {
         );
         assert!(!dir.exists());
 
-        let init = |given| init(&dir, given, &Recorder::default());
-        init(Some(Server::KR)).unwrap();
-        let install = Install::open(&dir).unwrap();
-        assert_eq!(install.dir, dir);
-        assert_eq!((install.server, install.installed), (Server::KR, None));
+        let new = init(&dir, Server::KR).unwrap();
+        for install in [new, Install::open(&dir).unwrap()] {
+            assert_eq!(install.dir, dir);
+            assert_eq!((install.server, install.installed), (Server::KR, None));
+        }
         // Again, it changes nothing, whatever else is in the folder by then.
         let manifest = || fs::read(dir.join(metadata::MANIFEST_FILE)).unwrap();
         let before = manifest();
         fs::write(dir.join("arknights.sh"), "").unwrap();
-        init(None).unwrap();
-        init(Some(Server::KR)).unwrap();
-        let err = init(Some(Server::EN)).unwrap_err();
+        init(&dir, Server::KR).unwrap();
+        let err = init(&dir, Server::EN).unwrap_err();
         assert!(
             matches!(
                 err,
                 Error::WrongServer {
                     installed: Server::KR,
-                    given: Server::EN,
+                    wanted: Server::EN,
                     ..
                 }
             ),
@@ -227,7 +176,7 @@ mod tests {
         metadata::write_config(&sub, Server::EN, &test_game()).unwrap();
         let err = Install::open(&dir).unwrap_err();
         assert!(matches!(err, Error::NotInstalled { .. }), "{err:?}");
-        let err = init(&dir, None, &Recorder::default()).unwrap_err();
+        let err = init(&dir, Server::EN).unwrap_err();
         assert!(
             matches!(&err, Error::FolderInUse { dir: used } if *used == dir),
             "{err:?}"

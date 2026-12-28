@@ -30,11 +30,11 @@ pub enum Error {
     },
     /// There's no install in `dir`.
     NotInstalled { dir: PathBuf },
-    /// `dir` has an install of the server `installed`, not of the one `given` as an option.
+    /// `dir` has an install of the server `installed`, not of the one `wanted`.
     WrongServer {
         dir: PathBuf,
         installed: &'static Server,
-        given: &'static Server,
+        wanted: &'static Server,
     },
     /// The metadata in `dir` doesn't agree on a server lancet knows. It names these game `tags`.
     UnclearServer { dir: PathBuf, tags: Vec<String> },

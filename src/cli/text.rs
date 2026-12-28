@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use indicatif::BinaryBytes;
 
+use super::ServerSource;
 use crate::core::{
     CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FeedError,
     FileAction, FileError, FileList, FileListError, Install, MANIFEST_FILE, PathProblem,
-    ReplyProblem, RequestError, Server, ServerSource, quote_word,
+    ReplyProblem, RequestError, Server, quote_word,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -72,32 +73,6 @@ pub fn event(event: &Event) -> Message {
     use Message::*;
     let status = |label, value| Status(vec![line(label, value)]);
     match event {
-        Event::Initialized {
-            server: new,
-            source,
-            dir,
-            new_folder,
-        } => {
-            let location = match new_folder {
-                true => location(dir).with_note("new folder"),
-                false => location(dir),
-            };
-            Status(vec![
-                server(new).with_note(server_source(source)),
-                location,
-                line("Initialized", new.tag),
-                line(
-                    "Next",
-                    "`lancet launch` to download and start the game, `lancet update` to only download it",
-                ),
-            ])
-        }
-        Event::AlreadyInitialized { install } => Status(vec![
-            server(install.server),
-            location(&install.dir),
-            line("Unchanged", install.server.tag).with_note("already initialized"),
-        ]),
-
         Event::LauncherVersion { version, url } => Detail(line(
             "Launcher",
             format!("official version {version}, from {url}"),
@@ -224,18 +199,44 @@ pub fn event(event: &Event) -> Message {
     }
 }
 
-fn server(server: &Server) -> Line {
+fn server_line(server: &Server) -> Line {
     line("Server", server.name)
 }
 
-/// The install folder.
 fn location(dir: &Path) -> Line {
     line("Location", dir.display().to_string())
 }
 
 /// The install a command works on.
 pub fn found(install: &Install) -> Vec<Line> {
-    vec![server(install.server), location(&install.dir)]
+    vec![server_line(install.server), location(&install.dir)]
+}
+
+/// A new install was started, and what to do next.
+pub fn initialized(install: &Install, source: &ServerSource, new_folder: bool) -> Vec<Line> {
+    let location = location(&install.dir);
+    let location = match new_folder {
+        true => location.with_note("new folder"),
+        false => location,
+    };
+    vec![
+        server_line(install.server).with_note(server_source(source)),
+        location,
+        line("Initialized", install.server.tag),
+        line(
+            "Next",
+            "`lancet launch` to download and start the game, `lancet update` to only download it",
+        ),
+    ]
+}
+
+/// There was an install already, so no new one was started.
+pub fn already_initialized(install: &Install) -> Vec<Line> {
+    vec![
+        server_line(install.server),
+        location(&install.dir),
+        line("Unchanged", install.server.tag).with_note("already initialized"),
+    ]
 }
 
 /// How many files of a download are done, for the progress line.
@@ -292,13 +293,13 @@ pub fn error(e: &Error) -> String {
         Error::WrongServer {
             dir,
             installed,
-            given,
+            wanted,
         } => format!(
             "{} holds another server's install ({}), but --server is {}; choose another folder \
              with --path, or empty this one first",
             dir.display(),
             installed.name,
-            given.name
+            wanted.name
         ),
         Error::UnclearServer { dir, tags } => format!(
             "can't tell which server's install is in {}: its metadata says {}",
@@ -393,7 +394,7 @@ pub fn status(install: &Install) -> Vec<Line> {
         None => (location.with_note("incomplete"), "-"),
     };
     vec![
-        server(install.server),
+        server_line(install.server),
         location,
         line("Installed", installed),
     ]
@@ -606,26 +607,31 @@ mod tests {
 
     #[test]
     fn new_installs() {
-        let started = |source, new_folder| {
-            let message = event(&Event::Initialized {
-                server: Server::JP,
-                source: &source,
-                dir: Path::new("games"),
-                new_folder,
-            });
-            match message {
-                Message::Status(lines) => <[Line; 4]>::try_from(lines).unwrap(),
-                _ => panic!("not shown"),
-            }
+        let install = Install {
+            dir: "games".into(),
+            server: Server::JP,
+            installed: None,
         };
-        let [server, location, initialized, _] =
-            started(ServerSource::Locale("ja-JP".into()), true);
-        assert_eq!(server, line("Server", "JP").with_note("from locale ja-JP"));
-        assert_eq!(location, line("Location", "games").with_note("new folder"));
-        assert_eq!(initialized, line("Initialized", "Arknights_JP"));
-        let [server, location, ..] = started(ServerSource::Given, false);
-        assert_eq!(server, line("Server", "JP").with_note("from --server"));
-        assert_eq!(location, line("Location", "games"));
+        let started = |source, new_folder| {
+            let mut lines = initialized(&install, &source, new_folder);
+            lines.truncate(3);
+            lines
+        };
+        assert_eq!(
+            started(ServerSource::Locale("ja-JP".into()), true),
+            [
+                line("Server", "JP").with_note("from locale ja-JP"),
+                line("Location", "games").with_note("new folder"),
+                line("Initialized", "Arknights_JP")
+            ]
+        );
+        assert_eq!(
+            started(ServerSource::Given, false)[..2],
+            [
+                line("Server", "JP").with_note("from --server"),
+                line("Location", "games")
+            ]
+        );
     }
 
     #[test]
@@ -692,7 +698,7 @@ mod tests {
             error(&Error::WrongServer {
                 dir: "x".into(),
                 installed: Server::JP,
-                given: Server::KR,
+                wanted: Server::KR,
             }),
             "x holds another server's install (JP), but --server is KR; \
              choose another folder with --path, or empty this one first"
