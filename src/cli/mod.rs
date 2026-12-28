@@ -10,6 +10,7 @@ use std::io::{self, IsTerminal};
 use std::panic;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -20,6 +21,9 @@ use console::Console;
 
 /// The exit code for command-line options that are wrong, which is also clap's.
 const USAGE: u8 = 2;
+
+/// How long to watch a detached game after starting it for an immediate failure.
+const LAUNCH_WAIT: Duration = Duration::from_secs(3);
 
 pub fn main() -> ExitCode {
     // A panic is a bug in lancet. In a window of lancet's own, its message needs the pause too.
@@ -70,9 +74,12 @@ fn run(args: Args, console: &Console) -> Result<(), Error> {
             commandline,
         } => {
             // Run from a shell, whose terminal stays open: like any program started there, the game
-            // shares it. Otherwise lancet's window closes when it exits, as from a shortcut.
-            let foreground = io::stdin().is_terminal() && !platform::console_is_own();
-            open()?.launch(offline, commandline.as_deref(), foreground, console)
+            // shares it, and lancet stays until it exits. Otherwise lancet's window closes when
+            // lancet exits, as from a shortcut, so it only watches for an immediate failure.
+            let shared = io::stdin().is_terminal() && !platform::console_is_own();
+            let detach = !shared;
+            let game = open()?.launch(offline, commandline.as_deref(), detach, console)?;
+            game.wait(detach.then_some(LAUNCH_WAIT))
         }
         Command::Verify => open()?.verify(console),
         Command::Status => status(&Install::open(&dir)?, console),

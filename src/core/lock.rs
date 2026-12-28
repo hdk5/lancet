@@ -11,6 +11,7 @@ use crate::platform::open_exclusive;
 pub const LOCK_FILE: &str = ".lancet-lock";
 
 /// The lock on the install in a folder, held until this is dropped.
+#[derive(Debug)]
 pub struct InstallLock {
     _file: File,
 }

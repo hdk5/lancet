@@ -180,6 +180,7 @@ pub fn start_elevated(
 }
 
 /// A program started by [`start_elevated`], by its process handle.
+#[derive(Debug)]
 pub struct Process(HANDLE);
 
 impl Process {

@@ -8,7 +8,7 @@ use crate::core::commit::{delete_files, replace_files};
 use crate::core::download::download_all;
 use crate::core::error::{Error, FileList, Result};
 use crate::core::install::Install;
-use crate::core::launch::{check_commandline, game_running, launch};
+use crate::core::launch::{Game, check_commandline, game_running, launch};
 use crate::core::lock::InstallLock;
 use crate::core::metadata::{self, Installed, ManifestHeader};
 use crate::core::plan::{
@@ -35,34 +35,35 @@ impl Install {
 
     /// Does what [`update`](Self::update) does, then starts the game. If the server can't be
     /// reached, or with `offline`, which never contacts it, a good install is started as it is.
+    /// Unless `offline`, the install stays locked until the game returned is dropped.
     /// `commandline` is one for the game, like Steam's launch options; where the game needs Wine or
-    /// Proton, it has to start it through them. In the `foreground`, the game shares lancet's
-    /// terminal, and this waits for it to exit, instead of detaching it.
+    /// Proton, it has to start it through them. With `detach`, the game is kept apart from this
+    /// program and its terminal, so that it goes on when they close.
     pub fn launch(
         self,
         offline: bool,
         commandline: Option<&str>,
-        foreground: bool,
+        detach: bool,
         report: &dyn Report,
-    ) -> Result<()> {
+    ) -> Result<Game> {
         check_commandline(&self.dir, commandline.unwrap_or_default())?;
         if self.is_running() {
             return Err(Error::AlreadyRunning);
         }
-        // Held until this returns, so also while a game in the foreground runs.
-        let _lock;
-        let game = if offline {
-            installed_offline(&self)?
+        let (lock, game) = if offline {
+            (None, installed_offline(&self)?)
         } else {
-            _lock = InstallLock::hold(&self.dir)?;
-            update_if_needed(&Api::connect(self.server, report), &self, true, report)?
+            let lock = InstallLock::hold(&self.dir)?;
+            let api = Api::connect(self.server, report);
+            (Some(lock), update_if_needed(&api, &self, true, report)?)
         };
         launch(
             &self.dir,
             &game.exe,
             &game.params,
             commandline,
-            foreground,
+            detach,
+            lock,
             report,
         )
     }
@@ -407,13 +408,13 @@ mod tests {
         let quiet = Recorder::default();
         for result in [
             open().update(&quiet),
-            open().launch(false, ALONE, false, &quiet),
+            open().launch(false, ALONE, true, &quiet).map(drop),
             open().verify(&quiet),
         ] {
             assert!(matches!(result, Err(Error::Locked { .. })), "{result:?}");
         }
         // It only reads, so it gets further.
-        let result = open().launch(true, ALONE, false, &quiet);
+        let result = open().launch(true, ALONE, true, &quiet);
         assert!(
             matches!(result, Err(Error::DamagedOffline(Damage::Incomplete))),
             "{result:?}"
@@ -432,7 +433,7 @@ mod tests {
         let unclosed = Some("\"umu-run %command%");
         let install = Install::open(&dir).unwrap();
         let err = install
-            .launch(false, unclosed, false, &Recorder::default())
+            .launch(false, unclosed, true, &Recorder::default())
             .unwrap_err();
         assert!(
             matches!(err, Error::Commandline(CommandlineError::UnclosedQuote)),
@@ -449,7 +450,7 @@ mod tests {
         let quiet = Recorder::default();
 
         let mut game = start_stand_in(&dir.join("Arknights.exe"));
-        let starting = [false, true].map(|offline| open().launch(offline, ALONE, false, &quiet));
+        let starting = [false, true].map(|offline| open().launch(offline, ALONE, true, &quiet));
         let writing = [open().update(&quiet), open().verify(&quiet)];
         game.kill().unwrap();
         game.wait().unwrap();

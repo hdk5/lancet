@@ -8,12 +8,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::core::error::{Error, Result};
+use crate::core::lock::InstallLock;
 use crate::core::plan::disk_path;
 use crate::core::report::{Event, Report};
 use crate::platform;
-
-/// How long to watch the game after starting it for an immediate failure.
-const LAUNCH_WAIT: Duration = Duration::from_secs(3);
 
 /// Why a command line can't be used.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -27,18 +25,18 @@ pub enum CommandlineError {
     NeedsWine,
 }
 
-/// Starts the game: `<dir>\<exe>.exe` with `params`, in `dir`. In the foreground it shares
-/// lancet's terminal, and an exit with an error is reported whenever it comes. Otherwise it's
-/// detached from the console, and watched for a few seconds for an exit with an error.
-/// `dir` must be absolute, since the program is started from there.
+/// Starts the game: `<dir>\<exe>.exe` with `params`, in `dir`. The [`Game`] returned keeps `lock`.
+/// `dir` must be absolute, since the program is started from there. `commandline` and `detach` are
+/// those of [`Install::launch`](crate::core::Install::launch).
 pub fn launch(
     dir: &Path,
     exe: &str,
     params: &[String],
     commandline: Option<&str>,
-    foreground: bool,
+    detach: bool,
+    lock: Option<InstallLock>,
     report: &dyn Report,
-) -> Result<()> {
+) -> Result<Game> {
     let name = exe_name(exe);
     let path = disk_path(dir, &name);
     let argv = launch_argv(&path, params, commandline.unwrap_or_default())?;
@@ -49,43 +47,70 @@ pub fn launch(
         error,
     };
     let mut command = std::process::Command::new(program);
-    if !foreground {
+    if detach {
         platform::detach(&mut command);
     }
-    let mut started = match command.args(args).current_dir(dir).spawn() {
-        Ok(child) => Started::Child(child),
+    let started = match command.args(args).current_dir(dir).spawn() {
+        Ok(child) => Some(Started::Child(child)),
         Err(e) if platform::requires_elevation(&e) => {
             report.event(Event::NeedsElevation);
             match platform::start_elevated(program, args, dir).map_err(cant_start)? {
-                Some(process) => Started::Elevated(process),
+                Some(process) => Some(Started::Elevated(process)),
                 // Rare: started, but there's nothing to wait for or check its exit by.
                 None => {
                     report.event(Event::StartedUnwatched { name: &name });
-                    return Ok(());
+                    None
                 }
             }
         }
         Err(e) => return Err(cant_start(e)),
     };
-    let since = Instant::now();
-    while foreground || since.elapsed() < LAUNCH_WAIT {
-        let exit = started.exit().map_err(|error| Error::Watch {
-            name: name.clone(),
-            error,
-        })?;
-        match exit {
-            Some(status) if status.success() => break,
-            Some(status) => {
-                return Err(Error::GameExited {
-                    name,
-                    status,
-                    at_once: !foreground,
-                });
+    Ok(Game {
+        name,
+        started,
+        _lock: lock,
+    })
+}
+
+/// The game, just started. Dropping this leaves it running.
+#[derive(Debug)]
+pub struct Game {
+    name: String,
+    /// None if there's nothing to watch it by.
+    started: Option<Started>,
+    /// Keeps the install locked until this is dropped.
+    _lock: Option<InstallLock>,
+}
+
+impl Game {
+    /// Waits for the game to exit, but not longer than `limit`. An exit with an error is an error;
+    /// a game that still runs isn't.
+    pub fn wait(mut self, limit: Option<Duration>) -> Result<()> {
+        let Some(started) = &mut self.started else {
+            return Ok(());
+        };
+        let since = Instant::now();
+        while limit.is_none_or(|limit| since.elapsed() < limit) {
+            match started.exit() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(status)) => {
+                    return Err(Error::GameExited {
+                        name: self.name,
+                        status,
+                        at_once: limit.is_some(),
+                    });
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(error) => {
+                    return Err(Error::Watch {
+                        name: self.name,
+                        error,
+                    });
+                }
             }
-            None => thread::sleep(Duration::from_millis(100)),
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The file name of the game's executable `exe`, which may lack its `.exe`.
@@ -98,6 +123,7 @@ fn exe_name(exe: &str) -> String {
 }
 
 /// The started program, watched for how it exits.
+#[derive(Debug)]
 enum Started {
     Child(std::process::Child),
     /// Started through the shell, for administrator rights.
@@ -217,7 +243,9 @@ mod tests {
 
     use crate::core::test_util::{Recorder, copy_program, start_stand_in, test_target};
 
-    /// Starts the game detached.
+    const LIMIT: Duration = Duration::from_secs(3);
+
+    /// Starts the game detached and watches it for a few seconds.
     #[cfg(windows)]
     fn launch_detached(
         dir: &Path,
@@ -226,7 +254,16 @@ mod tests {
         commandline: Option<&str>,
     ) -> Result<()> {
         let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-        launch(dir, exe, &params, commandline, false, &Recorder::default())
+        launch(
+            dir,
+            exe,
+            &params,
+            commandline,
+            true,
+            None,
+            &Recorder::default(),
+        )?
+        .wait(Some(LIMIT))
     }
 
     #[test]
@@ -275,8 +312,8 @@ mod tests {
     }
 
     #[test]
-    fn launching_in_the_foreground() {
-        let dir = test_target("foreground").parent().unwrap().to_path_buf();
+    fn waiting_for_the_exit() {
+        let dir = test_target("waiting").parent().unwrap().to_path_buf();
         // A stand-in for the game: a copy of cmd.exe on Windows, of sh elsewhere.
         let (shell, name, flag) = if cfg!(windows) {
             let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
@@ -287,23 +324,32 @@ mod tests {
         copy_program(&shell, &dir.join(name));
         let run = |script: &str| {
             let params = [flag.to_string(), script.to_string()];
-            launch(&dir, "Game", &params, None, true, &Recorder::default())
+            launch(
+                &dir,
+                "Game",
+                &params,
+                None,
+                false,
+                None,
+                &Recorder::default(),
+            )?
+            .wait(None)
         };
 
-        // lancet waits for it: what it did is done when launch returns.
+        // What it did is done after the wait.
         run("echo ok>started.txt").unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("started.txt")).unwrap().trim(),
             "ok"
         );
-        // An exit with an error is reported even after the few seconds a detached start waits.
+        // An exit with an error is reported however late it is.
         let late = match cfg!(windows) {
             true => "ping -n 5 127.0.0.1 >nul & exit 4",
             false => "sleep 4; exit 4",
         };
         let since = Instant::now();
         let err = run(late).unwrap_err();
-        assert!(since.elapsed() > LAUNCH_WAIT);
+        assert!(since.elapsed() > LIMIT);
         assert!(
             matches!(&err, Error::GameExited { name, status, at_once: false }
                 if name == "Game.exe" && status.code() == Some(4)),

@@ -96,6 +96,7 @@ pub fn start_elevated(_: &OsStr, _: &[OsString], _: &Path) -> io::Result<Option<
 }
 
 /// A program started by [`start_elevated`], so there's never one.
+#[derive(Debug)]
 pub enum Process {}
 
 impl Process {
