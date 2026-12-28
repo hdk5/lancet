@@ -17,8 +17,6 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Why a command stopped.
 #[derive(Debug)]
 pub enum Error {
-    /// The current directory can't be read.
-    CurrentDir(io::Error),
     /// Something on the local disk failed.
     File(FileError),
     /// A request to the server failed.
@@ -30,7 +28,7 @@ pub enum Error {
         list: FileList,
         error: FileListError,
     },
-    /// The command needs an install, and there's none in `dir`.
+    /// There's no install in `dir`.
     NotInstalled { dir: PathBuf },
     /// `dir` has an install of the server `installed`, not of the one `given` as an option.
     WrongServer {

@@ -12,8 +12,8 @@ use indicatif::BinaryBytes;
 
 use crate::core::{
     CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FeedError,
-    FileAction, FileError, FileList, FileListError, MANIFEST_FILE, PathProblem, ReplyProblem,
-    RequestError, Server, ServerSource, Target, quote_word,
+    FileAction, FileError, FileList, FileListError, Install, MANIFEST_FILE, PathProblem,
+    ReplyProblem, RequestError, Server, ServerSource, quote_word,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -72,7 +72,6 @@ pub fn event(event: &Event) -> Message {
     use Message::*;
     let status = |label, value| Status(vec![line(label, value)]);
     match event {
-        Event::Found { target } => Status(vec![server(target.server), location(&target.dir)]),
         Event::Initialized {
             server: new,
             source,
@@ -93,10 +92,10 @@ pub fn event(event: &Event) -> Message {
                 ),
             ])
         }
-        Event::AlreadyInitialized { target } => Status(vec![
-            server(target.server),
-            location(&target.dir),
-            line("Unchanged", target.server.tag).with_note("already initialized"),
+        Event::AlreadyInitialized { install } => Status(vec![
+            server(install.server),
+            location(&install.dir),
+            line("Unchanged", install.server.tag).with_note("already initialized"),
         ]),
 
         Event::LauncherVersion { version, url } => Detail(line(
@@ -234,6 +233,11 @@ fn location(dir: &Path) -> Line {
     line("Location", dir.display().to_string())
 }
 
+/// The install a command works on.
+pub fn found(install: &Install) -> Vec<Line> {
+    vec![server(install.server), location(&install.dir)]
+}
+
 /// How many files of a download are done, for the progress line.
 pub fn files_done(done: usize, total: usize) -> String {
     format!("files {done}/{total}")
@@ -265,7 +269,6 @@ fn duration(time: Duration) -> String {
 /// An error, after "error: " or as the reason in another message.
 pub fn error(e: &Error) -> String {
     match e {
-        Error::CurrentDir(e) => format!("can't read the current directory: {}", with_sources(e)),
         Error::File(e) => file_error(e),
         Error::Request(e) => request_error(e),
         Error::NoFileList { version } => format!("the server has no file list for {version}"),
@@ -383,14 +386,14 @@ fn server_source(source: &ServerSource) -> String {
 }
 
 /// The part of the status that needs no server.
-pub fn status(target: &Target) -> Vec<Line> {
-    let location = location(&target.dir);
-    let (location, installed) = match &target.installed {
+pub fn status(install: &Install) -> Vec<Line> {
+    let location = location(&install.dir);
+    let (location, installed) = match &install.installed {
         Some(installed) => (location, installed.version.as_str()),
         None => (location.with_note("incomplete"), "-"),
     };
     vec![
-        server(target.server),
+        server(install.server),
         location,
         line("Installed", installed),
     ]
@@ -628,7 +631,7 @@ mod tests {
     #[test]
     fn status_lines() {
         let shown = |installed| {
-            let lines = status(&Target {
+            let lines = status(&Install {
                 dir: "games".into(),
                 server: Server::KR,
                 installed,

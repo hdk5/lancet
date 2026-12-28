@@ -8,16 +8,12 @@ use std::time::Duration;
 use crate::core::api::{FeedError, RequestError};
 use crate::core::download::DownloadError;
 use crate::core::error::Error;
-use crate::core::location::{ServerSource, Target};
+use crate::core::install::{Install, ServerSource};
 use crate::core::plan::Damage;
 use crate::core::server::Server;
 
 /// Something that happened, or is about to.
 pub enum Event<'a> {
-    /// The install a command works on.
-    Found {
-        target: &'a Target,
-    },
     /// A new install was started in `dir`, for this server, chosen because of `source`. Nothing is
     /// downloaded yet. `new_folder`: `dir` didn't exist before.
     Initialized {
@@ -28,7 +24,7 @@ pub enum Event<'a> {
     },
     /// There's an install already, so no new one was started.
     AlreadyInitialized {
-        target: &'a Target,
+        install: &'a Install,
     },
 
     /// The official launcher's version, sent in requests, was read from its feed at `url`.

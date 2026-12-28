@@ -7,7 +7,7 @@ use std::process::ExitStatus;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::core::error::{Error, FileAction, Result, file_error};
+use crate::core::error::{Error, Result};
 use crate::core::plan::disk_path;
 use crate::core::report::{Event, Report};
 use crate::platform;
@@ -27,29 +27,21 @@ pub enum CommandlineError {
     NeedsWine,
 }
 
-/// How to start the game.
-#[derive(Clone, Copy)]
-pub struct Launch<'a> {
-    /// A command line for it, like Steam's launch options.
-    pub commandline: Option<&'a str>,
-    /// Share lancet's terminal and wait for the game to exit, instead of detaching it.
-    pub foreground: bool,
-}
-
 /// Starts the game: `<dir>\<exe>.exe` with `params`, in `dir`. In the foreground it shares
 /// lancet's terminal, and an exit with an error is reported whenever it comes. Otherwise it's
 /// detached from the console, and watched for a few seconds for an exit with an error.
+/// `dir` must be absolute, since the program is started from there.
 pub fn launch(
     dir: &Path,
     exe: &str,
     params: &[String],
-    how: Launch,
+    commandline: Option<&str>,
+    foreground: bool,
     report: &dyn Report,
 ) -> Result<()> {
     let name = exe_name(exe);
     let path = disk_path(dir, &name);
-    let path = std::path::absolute(&path).map_err(file_error(FileAction::Resolve, &path))?;
-    let argv = launch_argv(&path, params, how.commandline.unwrap_or_default())?;
+    let argv = launch_argv(&path, params, commandline.unwrap_or_default())?;
     report.event(Event::Starting(&argv));
     let (program, args) = argv.split_first().expect("at least the game's path");
     let cant_start = |error| Error::Start {
@@ -57,7 +49,7 @@ pub fn launch(
         error,
     };
     let mut command = std::process::Command::new(program);
-    if !how.foreground {
+    if !foreground {
         platform::detach(&mut command);
     }
     let mut started = match command.args(args).current_dir(dir).spawn() {
@@ -76,7 +68,7 @@ pub fn launch(
         Err(e) => return Err(cant_start(e)),
     };
     let since = Instant::now();
-    while how.foreground || since.elapsed() < LAUNCH_WAIT {
+    while foreground || since.elapsed() < LAUNCH_WAIT {
         let exit = started.exit().map_err(|error| Error::Watch {
             name: name.clone(),
             error,
@@ -87,7 +79,7 @@ pub fn launch(
                 return Err(Error::GameExited {
                     name,
                     status,
-                    at_once: !how.foreground,
+                    at_once: !foreground,
                 });
             }
             None => thread::sleep(Duration::from_millis(100)),
@@ -225,12 +217,16 @@ mod tests {
 
     use crate::core::test_util::{Recorder, copy_program, start_stand_in, test_target};
 
+    /// Starts the game detached.
     #[cfg(windows)]
-    fn detached(commandline: Option<&str>) -> Launch<'_> {
-        Launch {
-            commandline,
-            foreground: false,
-        }
+    fn launch_detached(
+        dir: &Path,
+        exe: &str,
+        params: &[&str],
+        commandline: Option<&str>,
+    ) -> Result<()> {
+        let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+        launch(dir, exe, &params, commandline, false, &Recorder::default())
     }
 
     #[test]
@@ -240,67 +236,31 @@ mod tests {
         // A stand-in for the game; cmd.exe runs from any folder.
         let cmd = Path::new(&std::env::var("SystemRoot").unwrap()).join("System32\\cmd.exe");
         copy_program(&cmd, &dir.join("Game.exe"));
-        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
 
         // Runs in the install folder, with the params; ".exe" added only when missing.
-        launch(
-            &dir,
-            "Game",
-            &args(&["/c", "echo ok>started.txt"]),
-            detached(None),
-            &Recorder::default(),
-        )
-        .unwrap();
+        launch_detached(&dir, "Game", &["/c", "echo ok>started.txt"], None).unwrap();
         thread::sleep(Duration::from_millis(500));
         assert_eq!(
             fs::read_to_string(dir.join("started.txt")).unwrap().trim(),
             "ok"
         );
-        launch(
-            &dir,
-            "Game.exe",
-            &args(&["/c", "exit 0"]),
-            detached(None),
-            &Recorder::default(),
-        )
-        .unwrap();
+        launch_detached(&dir, "Game.exe", &["/c", "exit 0"], None).unwrap();
 
-        let err = launch(
-            &dir,
-            "Game",
-            &args(&["/c", "exit 3"]),
-            detached(None),
-            &Recorder::default(),
-        )
-        .unwrap_err();
+        let err = launch_detached(&dir, "Game", &["/c", "exit 3"], None).unwrap_err();
         assert!(
             matches!(&err, Error::GameExited { status, at_once: true, .. } if status.code() == Some(3)),
             "{err:?}"
         );
-        let err = launch(&dir, "Missing", &[], detached(None), &Recorder::default()).unwrap_err();
+        let err = launch_detached(&dir, "Missing", &[], None).unwrap_err();
         assert!(matches!(err, Error::Start { .. }), "{err:?}");
 
         // Through a command line: words after the params, or around %command%.
-        launch(
-            &dir,
-            "Game",
-            &args(&["/c", "echo"]),
-            detached(Some("one>out1.txt")),
-            &Recorder::default(),
-        )
-        .unwrap();
+        launch_detached(&dir, "Game", &["/c", "echo"], Some("one>out1.txt")).unwrap();
         // The wrapper runs instead of the game, which needn't exist; it gets the game's path and
         // params. (Nesting console programs doesn't work here: the detached wrapper has no console.)
         let wrapper = dir.join("Game.exe");
         let wrapped = format!("\"{}\" /c echo %command% >out2.txt", wrapper.display());
-        launch(
-            &dir,
-            "Missing",
-            &args(&["x"]),
-            detached(Some(&wrapped)),
-            &Recorder::default(),
-        )
-        .unwrap();
+        launch_detached(&dir, "Missing", &["x"], Some(&wrapped)).unwrap();
         thread::sleep(Duration::from_millis(500));
         assert_eq!(
             fs::read_to_string(dir.join("out1.txt")).unwrap().trim(),
@@ -325,13 +285,9 @@ mod tests {
             (PathBuf::from("/bin/sh"), "Game.exe", "-c")
         };
         copy_program(&shell, &dir.join(name));
-        let foreground = Launch {
-            commandline: None,
-            foreground: true,
-        };
         let run = |script: &str| {
             let params = [flag.to_string(), script.to_string()];
-            launch(&dir, "Game", &params, foreground, &Recorder::default())
+            launch(&dir, "Game", &params, None, true, &Recorder::default())
         };
 
         // lancet waits for it: what it did is done when launch returns.

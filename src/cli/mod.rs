@@ -8,12 +8,11 @@ mod text;
 
 use std::io::{self, IsTerminal};
 use std::panic;
-use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::core::{self, Error, Launch};
+use crate::core::{self, Error, Install};
 use crate::platform;
 use args::{Args, Command};
 use console::Console;
@@ -42,7 +41,7 @@ pub fn main() -> ExitCode {
         }
     };
     let console = Console::new(args.verbose);
-    let Err(e) = run(&args.command, args.path.as_deref(), &console) else {
+    let Err(e) = run(args, &console) else {
         return ExitCode::SUCCESS;
     };
     console.error(&e);
@@ -53,37 +52,37 @@ pub fn main() -> ExitCode {
     }
 }
 
-/// Runs a command in the folder `path`, or in the current directory.
-fn run(command: &Command, path: Option<&Path>, console: &Console) -> Result<(), Error> {
-    use core::Command as Core;
-    let command = match command {
-        Command::Init { server } => return core::init(path, *server, console),
-        Command::Update => Core::Update,
+/// Runs the command given.
+fn run(args: Args, console: &Console) -> Result<(), Error> {
+    let dir = args.path.unwrap_or_else(|| ".".into());
+    // Shows what the command works on before it starts.
+    let open = || -> Result<Install, Error> {
+        let install = Install::open(&dir)?;
+        console.status(&text::found(&install));
+        Ok(install)
+    };
+    match args.command {
+        Command::Init { server } => core::init(&dir, server, console),
+        Command::Update => open()?.update(console),
         Command::Launch {
             offline,
             commandline,
-        } => Core::Launch {
-            offline: *offline,
-            how: Launch {
-                commandline: commandline.as_deref(),
-                // Run from a shell, whose terminal stays open: like any program started there, the
-                // game shares it. Otherwise lancet's window closes when it exits, as from a
-                // shortcut.
-                foreground: io::stdin().is_terminal() && !platform::console_is_own(),
-            },
-        },
-        Command::Verify => Core::Verify,
-        Command::Status => return status(path, console),
-    };
-    core::run(command, path, console)
+        } => {
+            // Run from a shell, whose terminal stays open: like any program started there, the game
+            // shares it. Otherwise lancet's window closes when it exits, as from a shortcut.
+            let foreground = io::stdin().is_terminal() && !platform::console_is_own();
+            open()?.launch(offline, commandline.as_deref(), foreground, console)
+        }
+        Command::Verify => open()?.verify(console),
+        Command::Status => status(&Install::open(&dir)?, console),
+    }
 }
 
 /// Shows the status, each part as soon as it's known: what needs the server can take a while. A
 /// server that can't be asked for the latest version is part of the status, not an error.
-fn status(path: Option<&Path>, console: &Console) -> Result<(), Error> {
-    let target = core::find_target(path)?;
-    console.status(&text::status(&target));
-    let latest = match target.latest(console) {
+fn status(install: &Install, console: &Console) -> Result<(), Error> {
+    console.status(&text::status(install));
+    let latest = match install.latest(console) {
         Ok(latest) => latest,
         Err(e) => {
             console.status(&[text::status_no_latest(&e)]);
