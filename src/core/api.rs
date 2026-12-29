@@ -142,6 +142,7 @@ impl<'a> Api<'a> {
     ///
     /// Everything goes over HTTPS, as the API itself does. Only tests have a server without it.
     pub fn connect(server: &'static Server, report: &'a dyn Report) -> Self {
+        report.event(Event::CheckingForUpdates);
         let client = agent(server.api.starts_with("https://"));
         let url = server.launcher_feed;
         let version = read_feed(&client, url)

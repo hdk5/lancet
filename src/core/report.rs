@@ -12,6 +12,8 @@ use crate::core::server::Server;
 
 /// Something that happened, or is about to.
 pub enum Event<'a> {
+    /// The first requests are made, which can take a while.
+    CheckingForUpdates,
     /// The official launcher's version, sent in requests, was read from its feed at `url`.
     LauncherVersion {
         version: &'a str,

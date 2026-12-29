@@ -86,6 +86,7 @@ pub fn event(event: &Event) -> Message {
     use Message::*;
     let status = |label, value| Status(vec![line(label, value)]);
     match event {
+        Event::CheckingForUpdates => status("Checking", "for updates".into()),
         Event::LauncherVersion { version, url } => Detail(line(
             "Launcher",
             format!("official version {version}, from {url}"),
