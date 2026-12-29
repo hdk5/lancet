@@ -17,7 +17,8 @@ fn a_closed_output_is_ignored() {
     std::fs::write(dir.join("manifest.json"), r#"{"name": "Arknights_EN"}"#).unwrap();
     let lancet = |stdout: Stdio, stderr: Stdio| {
         Command::new(env!("CARGO_BIN_EXE_lancet"))
-            .args(["launch", "--offline"])
+            // The command is there for Linux, where launch needs one. It never gets to running it.
+            .args(["launch", "--offline", "--", "%command%"])
             .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(stdout)
