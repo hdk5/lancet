@@ -143,7 +143,7 @@ pub struct DownloadSize {
 }
 
 /// How a download goes on.
-pub enum Progress {
+pub enum Progress<'a> {
     /// A download of this many files and bytes starts. What's neither to check nor to download is
     /// in `.tmp` files of an earlier run.
     Started {
@@ -162,12 +162,33 @@ pub enum Progress {
     MoreToDownload(u64),
     /// A file is downloaded and checked, or found already in place.
     FileDone,
+    /// What happens to the file at `path`, of `size` bytes. The totals are in the others.
+    File {
+        path: &'a str,
+        size: u64,
+        step: FileStep,
+    },
     /// The download is over, whether it succeeded or not.
     Finished,
+}
+
+/// How the work on one file goes on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FileStep {
+    /// Its check starts.
+    Checking,
+    /// Its download starts, which includes all attempts at it.
+    Downloading,
+    /// An attempt at its download failed, and the one of this number follows.
+    Retrying(usize),
+    /// This many of its bytes are checked or downloaded. Fewer than before if it starts over.
+    At(u64),
+    /// Its check or download is over, whether it succeeded or not.
+    Ended,
 }
 
 /// Receives events and progress, possibly from several download threads at once.
 pub trait Report: Sync {
     fn event(&self, event: Event<'_>);
-    fn progress(&self, progress: Progress);
+    fn progress(&self, progress: Progress<'_>);
 }

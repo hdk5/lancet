@@ -38,7 +38,7 @@ pub struct Args {
     /// The install folder [default: the current folder]
     #[arg(long, global = true)]
     pub path: Option<PathBuf>,
-    /// Print URLs, per-file actions and retries
+    /// Show the files in progress and other details
     #[arg(short, long, global = true)]
     pub verbose: bool,
 }

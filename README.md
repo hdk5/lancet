@@ -106,7 +106,7 @@ Options for every command:
 | Option | Meaning |
 |---|---|
 | `--path <folder>` | The install folder, instead of the one you're in |
-| `-v`, `--verbose` | Show URLs, each file's progress and retries |
+| `-v`, `--verbose` | Show the files in progress and other details. Sent to a file, as in `lancet -v update > log.txt 2>&1`, the output lists every file with its URL and every failed attempt instead |
 
 Options for one command:
 

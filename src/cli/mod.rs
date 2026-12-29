@@ -1,9 +1,10 @@
 //! The command-line interface, with everything between lancet and its user: `args` reads the
-//! options, `text` words what `core` reports, `console` shows it, and this module turns errors
-//! into exit codes.
+//! options, `text` words what `core` reports, `console` shows it, with `file_lines`, and this
+//! module turns errors into exit codes.
 
 mod args;
 mod console;
+mod file_lines;
 mod text;
 
 use std::io::{self, IsTerminal};

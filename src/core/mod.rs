@@ -31,7 +31,7 @@ pub use install::{Install, init};
 pub use launch::CommandlineError;
 pub use metadata::MANIFEST_FILE;
 pub use plan::{Damage, EntryProblem, FileListError, PathProblem};
-pub use report::{DownloadSize, Event, Progress, Report};
+pub use report::{DownloadSize, Event, FileStep, Progress, Report};
 pub use server::Server;
 
 // Needed by name only in the interface's tests so far.

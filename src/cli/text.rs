@@ -11,6 +11,7 @@ use std::time::Duration;
 use indicatif::BinaryBytes;
 
 use super::ServerSource;
+use super::file_lines::FileState;
 use crate::core::{
     CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FeedError,
     FileAction, FileError, FileList, FileListError, Install, MANIFEST_FILE, PathProblem,
@@ -58,8 +59,11 @@ pub enum Message {
     Warning(String),
     /// Shown only with `-v`.
     Detail(Line),
-    /// Shown only with `-v`, on stderr.
-    DetailWarning(String),
+    /// About a file being worked on. Shown only with `-v`, and not where the file has a line of its
+    /// own.
+    FileDetail(Line),
+    /// As above, on stderr.
+    FileWarning(String),
 }
 
 /// The label of the progress line while there's something to download.
@@ -67,6 +71,15 @@ pub const DOWNLOADING: &str = "Downloading";
 
 /// The label of the progress line while files are only checked.
 pub const CHECKING: &str = "Checking";
+
+/// The label of a file's own line. There's none for the first attempt at a download.
+pub fn file_label(state: &FileState) -> String {
+    match state {
+        FileState::Checking => "checking".into(),
+        FileState::Downloading(1) => String::new(),
+        FileState::Downloading(attempt) => format!("attempt {attempt}"),
+    }
+}
 
 /// The message for an event.
 pub fn event(event: &Event) -> Message {
@@ -151,22 +164,22 @@ pub fn event(event: &Event) -> Message {
             status("Checked", text)
         }
 
-        Event::AlreadyInPlace { path } => Detail(line("In place", shown(path))),
+        Event::AlreadyInPlace { path } => FileDetail(line("In place", shown(path))),
         Event::Downloading { path, url } => {
-            Detail(line("Downloading", format!("{} from {url}", shown(path))))
+            FileDetail(line("Downloading", format!("{} from {url}", shown(path))))
         }
-        Event::PartialTooBig { path } => Detail(line(
+        Event::PartialTooBig { path } => FileDetail(line(
             "Restarting",
             format!("{}: the .tmp is too big", shown(path)),
         )),
         Event::CantResume { path } => {
-            Detail(line("Restarting", format!("{}: can't resume", shown(path))))
+            FileDetail(line("Restarting", format!("{}: can't resume", shown(path))))
         }
         Event::DownloadFailed {
             path,
             attempt,
             error,
-        } => DetailWarning(format!(
+        } => FileWarning(format!(
             "{} (attempt {attempt}): {}",
             shown(path),
             download_error(error)
@@ -454,6 +467,15 @@ fn shown(path: &str) -> String {
     path.replace('/', MAIN_SEPARATOR_STR)
 }
 
+/// The path of a file with only the last of its folders. Files that are worked on together often
+/// have the same name, but not in folders of the same name.
+pub fn short_path(path: &str) -> String {
+    match path.rmatch_indices('/').nth(1) {
+        Some((i, _)) => format!("...{}", &path[i..]),
+        None => path.into(),
+    }
+}
+
 fn file_error(e: &FileError) -> String {
     let (path, error) = (e.path.display(), with_sources(&e.error));
     match e.action {
@@ -502,7 +524,9 @@ fn download_error(e: &DownloadError) -> String {
     match e {
         DownloadError::Disk(e) => file_error(e),
         DownloadError::Stopped => "stopped".into(),
-        DownloadError::Request(e) => with_sources(e),
+        DownloadError::Request { url, error } => {
+            format!("download of {url} failed: {}", with_sources(error))
+        }
         DownloadError::Interrupted { url, error } => {
             format!("download of {url} failed: {}", with_sources(error))
         }
@@ -598,6 +622,13 @@ mod tests {
         let words = ["umu-run", "/my games/x.exe", "", "-a=b"];
         let shown = command_line(&words.map(OsString::from));
         assert_eq!(shown, r#"umu-run "/my games/x.exe" "" -a=b"#);
+    }
+
+    #[test]
+    fn short_paths() {
+        assert_eq!(short_path("a/b/effects/x.ab"), ".../effects/x.ab");
+        assert_eq!(short_path("effects/x.ab"), "effects/x.ab");
+        assert_eq!(short_path("x.exe"), "x.exe");
     }
 
     #[test]

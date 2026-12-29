@@ -16,7 +16,7 @@ use crate::core::api::{Cdn, Release};
 use crate::core::error::{Error, FileAction, FileError, Result, file_error};
 use crate::core::files::{remove_file, tmp_path, with_retries};
 use crate::core::plan::{GameFile, disk_path, download_size};
-use crate::core::report::{Event, Progress, Report};
+use crate::core::report::{Event, FileStep, Progress, Report};
 
 /// For each download attempt, whether to use the backup CDN: 4 tries on the primary,
 /// 3 on the backup, then 3 more on the primary, like the official launcher.
@@ -65,7 +65,7 @@ pub enum DownloadError {
     /// Another download stopped every download.
     Stopped,
     /// The request failed, or got an HTTP error status.
-    Request(ureq::Error),
+    Request { url: String, error: ureq::Error },
     /// The connection broke during the download.
     Interrupted { url: String, error: io::Error },
     /// A resumed download got other bytes than those asked for.
@@ -175,6 +175,14 @@ impl<'a> Downloader<'a> {
         }
     }
 
+    /// Does `work` on `file`, which starts with `start`, and reports when it's over.
+    fn step<T>(&self, file: &GameFile, start: FileStep, work: impl FnOnce() -> T) -> T {
+        file_step(self.report, file, start);
+        let result = work();
+        file_step(self.report, file, FileStep::Ended);
+        result
+    }
+
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -237,7 +245,7 @@ impl<'a> Downloader<'a> {
                         if self.stopped() {
                             break;
                         }
-                        match self.check(file) {
+                        match self.step(file, FileStep::Checking, || self.check(file)) {
                             Ok(true) => self.report.progress(Progress::FileDone),
                             Ok(false) => {
                                 let size = download_size(self.dir, &[file]);
@@ -258,10 +266,13 @@ impl<'a> Downloader<'a> {
                         if self.stopped() {
                             break;
                         }
-                        match self.download(file) {
+                        match self.step(file, FileStep::Downloading, || self.download(file)) {
                             Ok(()) => self.report.progress(Progress::FileDone),
                             Err(DownloadError::Disk(e)) => stop(e.into()),
-                            Err(DownloadError::Request(e @ RequireHttpsOnly(_))) => {
+                            Err(DownloadError::Request {
+                                error: e @ RequireHttpsOnly(_),
+                                ..
+                            }) => {
                                 stop(Error::Request(e.into()));
                             }
                             Err(e) => failed.lock().unwrap().push((file, e)),
@@ -288,14 +299,15 @@ impl<'a> Downloader<'a> {
     fn check(&self, file: &GameFile) -> Result<bool, FileError> {
         let target = disk_path(self.dir, &file.path);
         let tmp = tmp_path(&target);
-        if already_in_place(&target, file) {
+        let at = |bytes| file_step(self.report, file, FileStep::At(bytes));
+        if already_in_place(&target, file, at) {
             self.report
                 .event(Event::AlreadyInPlace { path: &file.path });
             // A leftover .tmp would replace the good file at the end.
             remove_file(&tmp)?;
         } else if has_size(&tmp, file.size) {
             let digest =
-                with_retries(|| hash_file(&tmp)).map_err(file_error(FileAction::Read, &tmp))?;
+                with_retries(|| hash_file(&tmp, at)).map_err(file_error(FileAction::Read, &tmp))?;
             if digest.sum64() != file.hash {
                 remove_file(&tmp)?;
                 return Ok(false);
@@ -314,6 +326,7 @@ impl<'a> Downloader<'a> {
         let mut last_error = None;
         for (attempt, &use_backup) in USE_BACKUP.iter().enumerate() {
             if attempt > 0 {
+                file_step(self.report, file, FileStep::Retrying(attempt + 1));
                 thread::sleep(Duration::from_secs(attempt.min(5) as u64));
             }
             if self.stopped() {
@@ -334,7 +347,13 @@ impl<'a> Downloader<'a> {
                     self.downloaded.fetch_add(1, Ordering::Relaxed);
                     return Ok(());
                 }
-                Err(e @ (DownloadError::Disk(_) | DownloadError::Request(RequireHttpsOnly(_)))) => {
+                Err(
+                    e @ (DownloadError::Disk(_)
+                    | DownloadError::Request {
+                        error: RequireHttpsOnly(_),
+                        ..
+                    }),
+                ) => {
                     return Err(e);
                 }
                 Err(e) if self.stopped() => return Err(e),
@@ -387,7 +406,10 @@ impl<'a> Downloader<'a> {
             }
             response => response,
         };
-        let response = response.map_err(DownloadError::Request)?;
+        let response = response.map_err(|error| DownloadError::Request {
+            url: url.into(),
+            error,
+        })?;
         if response.status() != StatusCode::PARTIAL_CONTENT {
             partial.start_over();
             return Ok(response);
@@ -468,7 +490,7 @@ impl<'a> Partial<'a> {
             partial.delete()?;
         } else if size > 0 {
             // The checksum covers the whole file, so start with the bytes already downloaded.
-            partial.digest = with_retries(|| hash_file(&partial.tmp))
+            partial.digest = with_retries(|| hash_file(&partial.tmp, |bytes| partial.at(bytes)))
                 .map_err(file_error(FileAction::Read, &partial.tmp))?;
             partial.size = size;
         }
@@ -479,11 +501,17 @@ impl<'a> Partial<'a> {
         Ok(partial)
     }
 
+    /// Reports how far the file is.
+    fn at(&self, bytes: u64) {
+        file_step(self.report, self.file, FileStep::At(bytes));
+    }
+
     /// Forgets the bytes so far. [`Partial::writer`] then overwrites them.
     fn start_over(&mut self) {
         self.report.progress(Progress::MoreToDownload(self.size));
         self.size = 0;
         self.digest = crc64fast::Digest::new();
+        self.at(0);
     }
 
     /// Deletes the `.tmp` and starts over.
@@ -511,6 +539,7 @@ impl<'a> Partial<'a> {
             .map_err(file_error(FileAction::Write, &self.tmp))?;
         self.digest.write(bytes);
         self.size += bytes.len() as u64;
+        self.at(self.size);
         Ok(())
     }
 
@@ -540,26 +569,40 @@ impl<'a> Partial<'a> {
     }
 }
 
+fn file_step(report: &dyn Report, file: &GameFile, step: FileStep) {
+    report.progress(Progress::File {
+        path: &file.path,
+        size: file.size,
+        step,
+    });
+}
+
 /// The skip rule: whether `target` already exists with the right size and
 /// checksum, e.g. because an earlier run was interrupted while replacing files.
-fn already_in_place(target: &Path, file: &GameFile) -> bool {
-    has_size(target, file.size) && hash_file(target).is_ok_and(|digest| digest.sum64() == file.hash)
+/// Calls `at` with the bytes read so far.
+fn already_in_place(target: &Path, file: &GameFile, at: impl Fn(u64)) -> bool {
+    has_size(target, file.size)
+        && hash_file(target, at).is_ok_and(|digest| digest.sum64() == file.hash)
 }
 
 fn has_size(path: &Path, size: u64) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
-fn hash_file(path: &Path) -> io::Result<crc64fast::Digest> {
+/// The checksum of the file at `path`. Calls `at` with the bytes read so far.
+fn hash_file(path: &Path, at: impl Fn(u64)) -> io::Result<crc64fast::Digest> {
     let mut digest = crc64fast::Digest::new();
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; 1024 * 1024];
+    let mut read = 0;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             return Ok(digest);
         }
         digest.write(&buf[..n]);
+        read += n as u64;
+        at(read);
     }
 }
 
@@ -614,7 +657,7 @@ mod tests {
             hash: crc(b"xyz"),
             ..file
         };
-        assert!(!already_in_place(&dir.join("x.dll"), &other));
+        assert!(!already_in_place(&dir.join("x.dll"), &other, |_| {}));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -696,6 +739,43 @@ mod tests {
         // One with the wrong content is downloaded again.
         fs::write(&tmp, "wrong").unwrap();
         assert_eq!(download(&serve_names()), 5);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn steps_of_a_file() {
+        use FileStep::*;
+
+        let dir = test_target("steps").parent().unwrap().to_path_buf();
+        let files = named_files("file", 1);
+        let steps = |host: &str| {
+            let report = Recorder::default();
+            let release = release_from(host);
+            let files: Vec<&GameFile> = files.iter().collect();
+            download_all(&test_client(), &release, &files, &dir, &report).unwrap();
+            report.steps("file0")
+        };
+        // What an earlier run downloaded is read first. This server can't go on from there.
+        fs::write(dir.join("file0.tmp"), "fi").unwrap();
+        assert_eq!(
+            steps(&serve_names()),
+            [Downloading, At(2), At(0), At(5), Ended]
+        );
+        // Nothing listens on port 1: only the check is left to do.
+        assert_eq!(steps("http://127.0.0.1:1"), [Checking, At(5), Ended]);
+        fs::write(dir.join("file0.tmp"), "wrong").unwrap();
+        assert_eq!(
+            steps(&serve_names()),
+            [Checking, At(5), Ended, Downloading, At(0), At(5), Ended]
+        );
+        // A bad download is deleted before the next attempt.
+        fs::remove_file(dir.join("file0.tmp")).unwrap();
+        let (url, _) = serve(vec![("200 OK", "", b"wrong"), ("200 OK", "", b"file0")]);
+        let twice = [
+            [Downloading, At(0), At(5), At(0)],
+            [Retrying(2), At(0), At(5), Ended],
+        ];
+        assert_eq!(steps(&url), twice.concat());
         fs::remove_dir_all(&dir).unwrap();
     }
 

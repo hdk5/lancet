@@ -3,7 +3,7 @@
 //! terminal. Colors are left out there too, and when `NO_COLOR` is set.
 
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,12 +14,13 @@ use indicatif::{
     BinaryBytes, HumanDuration, ProgressBar, ProgressDrawTarget, ProgressState, ProgressStyle,
 };
 
+use super::file_lines::FileLines;
 use super::text::{self, Line, Message};
 use crate::core::{Error, Event, Progress, Report};
 use crate::platform;
 
 /// The width that labels are aligned to the right of.
-const LABEL_WIDTH: usize = 12;
+pub const LABEL_WIDTH: usize = 12;
 
 /// The width of the progress bar, on a terminal with room for it.
 const BAR_WIDTH: u16 = 30;
@@ -35,6 +36,8 @@ pub struct Console {
 /// A download in progress.
 struct Download {
     bar: ProgressBar,
+    /// Drawn along with the bar. Only with `-v`, on a terminal.
+    file_lines: Option<FileLines>,
     work: Work,
     files: usize,
     done: AtomicUsize,
@@ -180,6 +183,7 @@ impl Console {
 
     fn start(&self, files: usize, work: Work) {
         let bar = ProgressBar::new(work.total).with_position(work.done());
+        let file_lines = (self.verbose && !bar.is_hidden()).then(FileLines::default);
         let (_, columns) = Term::stderr().size();
         // On a narrow terminal, the bar gets the room that's left, and the label none.
         let start = match columns < BAR_WIDTH + NUMBERS_WIDTH {
@@ -196,10 +200,15 @@ impl Console {
                 let _ = write(&work, out);
             }
         };
+        let mut template = format!("{start}  {numbers}");
+        if file_lines.is_some() {
+            template += "\n{files}";
+        }
+        let files_key = file_lines.clone().unwrap_or_default();
         // Characters that the usual Windows console fonts have, and that tell the two parts of the
         // bar apart without colors.
         bar.set_style(
-            ProgressStyle::with_template(&format!("{start}  {numbers}"))
+            ProgressStyle::with_template(&template)
                 .expect("valid template")
                 .with_key("label", key(|work, out| out.write_str(work.label())))
                 .with_key(
@@ -213,6 +222,12 @@ impl Console {
                         None => out.write_str("-"),
                     }),
                 )
+                .with_key(
+                    "files",
+                    move |_: &ProgressState, out: &mut dyn fmt::Write| {
+                        let _ = out.write_str(&files_key.text());
+                    },
+                )
                 .progress_chars("━╸─"),
         );
         bar.set_message(text::files_done(0, files));
@@ -224,11 +239,18 @@ impl Console {
         }
         *self.download.lock().unwrap() = Some(Download {
             bar,
+            file_lines,
             work,
             files,
             done: AtomicUsize::new(0),
             finished,
         });
+    }
+
+    /// Whether the files being worked on have lines of their own.
+    fn shows_files(&self) -> bool {
+        let download = self.download.lock().unwrap();
+        download.as_ref().is_some_and(|d| d.file_lines.is_some())
     }
 
     fn with_bar(&self, f: impl FnOnce(&Download)) {
@@ -246,12 +268,20 @@ impl Report for Console {
             Message::Note(text) => self.note(&text),
             Message::Warning(text) => self.warning(&text),
             Message::Detail(line) if self.verbose => self.status(&[line]),
-            Message::DetailWarning(text) if self.verbose => self.warning(&text),
-            Message::Detail(_) | Message::DetailWarning(_) => {}
+            Message::FileDetail(line) if self.verbose => {
+                // Normal output may go elsewhere than those lines.
+                if !(self.shows_files() && io::stdout().is_terminal()) {
+                    self.status(&[line]);
+                }
+            }
+            Message::FileWarning(text) if self.verbose && !self.shows_files() => {
+                self.warning(&text);
+            }
+            Message::Detail(_) | Message::FileDetail(_) | Message::FileWarning(_) => {}
         }
     }
 
-    fn progress(&self, progress: Progress) {
+    fn progress(&self, progress: Progress<'_>) {
         match progress {
             Progress::Started {
                 files,
@@ -266,6 +296,13 @@ impl Report for Console {
                 let done = d.done.fetch_add(1, Ordering::Relaxed) + 1;
                 d.bar.set_message(text::files_done(done, d.files));
             }),
+            Progress::File { path, size, step } => {
+                if let Some(d) = &*self.download.lock().unwrap()
+                    && let Some(file_lines) = &d.file_lines
+                {
+                    file_lines.step(path, size, step);
+                }
+            }
             Progress::Finished => {
                 if let Some(d) = self.download.lock().unwrap().take() {
                     d.finished.store(true, Ordering::Relaxed);

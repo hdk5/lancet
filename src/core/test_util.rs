@@ -104,6 +104,7 @@ pub struct Recorder {
     left: std::sync::atomic::AtomicI64,
     received: std::sync::atomic::AtomicU64,
     request_retries: std::sync::atomic::AtomicUsize,
+    steps: std::sync::Mutex<Vec<(String, crate::core::report::FileStep)>>,
 }
 
 impl Recorder {
@@ -120,6 +121,13 @@ impl Recorder {
     /// Bytes that came from the server, as the end of a download reports them.
     pub fn received(&self) -> u64 {
         self.received.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// What happened to the file at `path`.
+    pub fn steps(&self, path: &str) -> Vec<crate::core::report::FileStep> {
+        let steps = self.steps.lock().unwrap();
+        let of_file = steps.iter().filter(|(file, _)| file == path);
+        of_file.map(|&(_, step)| step).collect()
     }
 
     pub fn request_retries(&self) -> usize {
@@ -143,7 +151,7 @@ impl crate::core::report::Report for Recorder {
         }
     }
 
-    fn progress(&self, progress: crate::core::report::Progress) {
+    fn progress(&self, progress: crate::core::report::Progress<'_>) {
         use crate::core::report::Progress;
         use std::sync::atomic::Ordering;
         let more = |n: u64| self.left.fetch_add(n as i64, Ordering::Relaxed);
@@ -152,6 +160,9 @@ impl crate::core::report::Report for Recorder {
             Progress::MoreToDownload(n) => drop(more(n)),
             Progress::Received(n) => drop(self.left.fetch_sub(n as i64, Ordering::Relaxed)),
             Progress::Checked(n) => drop(self.checked.fetch_add(n, Ordering::Relaxed)),
+            Progress::File { path, step, .. } => {
+                self.steps.lock().unwrap().push((path.into(), step));
+            }
             Progress::FileDone | Progress::Finished => {}
         }
     }
