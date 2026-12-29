@@ -220,9 +220,14 @@ fn location(dir: &Path) -> Line {
     line("Location", dir.display().to_string())
 }
 
-/// The install a command works on.
+/// The first lines of every command that works on an install that's already there. What a command
+/// shows after them is its own.
 pub fn found(install: &Install) -> Vec<Line> {
-    vec![server_line(install.server), location(&install.dir)]
+    let mut location = location(&install.dir);
+    if install.installed.is_none() {
+        location = location.with_note("incomplete");
+    }
+    vec![server_line(install.server), location]
 }
 
 /// A new install was started, and what to do next.
@@ -245,11 +250,9 @@ pub fn initialized(install: &Install, source: &ServerSource, new_folder: bool) -
 
 /// There was an install already, so no new one was started.
 pub fn already_initialized(install: &Install) -> Vec<Line> {
-    vec![
-        server_line(install.server),
-        location(&install.dir),
-        line("Unchanged", install.server.tag).with_note("already initialized"),
-    ]
+    let mut lines = found(install);
+    lines.push(line("Unchanged", install.server.tag).with_note("already initialized"));
+    lines
 }
 
 /// How many files of a download are done, for the progress line.
@@ -397,18 +400,10 @@ fn server_source(source: &ServerSource) -> String {
     }
 }
 
-/// The part of the status that needs no server.
-pub fn status(install: &Install) -> Vec<Line> {
-    let location = location(&install.dir);
-    let (location, installed) = match &install.installed {
-        Some(installed) => (location, installed.version.as_str()),
-        None => (location.with_note("incomplete"), "-"),
-    };
-    vec![
-        server_line(install.server),
-        location,
-        line("Installed", installed),
-    ]
+/// The status, after [`found`]: the installed version.
+pub fn status_installed(install: &Install) -> Line {
+    let installed = install.installed.as_ref();
+    line("Installed", installed.map_or("-", |i| &i.version))
 }
 
 /// The latest version, for the status.
@@ -658,22 +653,29 @@ mod tests {
                 line("Location", "games")
             ]
         );
+        assert_eq!(
+            already_initialized(&install),
+            [
+                line("Server", "JP"),
+                line("Location", "games").with_note("incomplete"),
+                line("Unchanged", "Arknights_JP").with_note("already initialized")
+            ]
+        );
     }
 
     #[test]
     fn status_lines() {
         let shown = |installed| {
-            let lines = status(&Install {
+            let install = Install {
                 dir: "games".into(),
                 server: Server::KR,
                 installed,
-            });
-            let [server, location, installed] = lines.try_into().unwrap();
+            };
+            let [server, location] = found(&install).try_into().unwrap();
             assert_eq!(server, line("Server", "KR"));
-            (location, installed)
+            (location, status_installed(&install))
         };
         let location = || line("Location", "games");
-        let not_installed = || line("Installed", "-");
         let installed = Installed {
             version: "43.0.0".into(),
             exe: "Arknights".into(),
@@ -685,7 +687,7 @@ mod tests {
         );
         assert_eq!(
             shown(None),
-            (location().with_note("incomplete"), not_installed())
+            (location().with_note("incomplete"), line("Installed", "-"))
         );
         assert_eq!(
             status_latest("43.0.0", true),

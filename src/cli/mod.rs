@@ -83,7 +83,7 @@ fn run(args: Args, console: &Console) -> Result<(), Error> {
             game.wait(detach.then_some(LAUNCH_WAIT))
         }
         Command::Verify => open()?.verify(console),
-        Command::Status => status(&Install::open(&dir)?, console),
+        Command::Status => status(&open()?, console),
     }
 }
 
@@ -145,7 +145,7 @@ fn init(dir: &Path, given: Option<&'static Server>, console: &Console) -> Result
 /// Shows the status, each part as soon as it's known: what needs the server can take a while. A
 /// server that can't be asked for the latest version is part of the status, not an error.
 fn status(install: &Install, console: &Console) -> Result<(), Error> {
-    console.status(&text::status(install));
+    console.status(&[text::status_installed(install)]);
     let latest = match install.latest(console) {
         Ok(latest) => latest,
         Err(e) => {
