@@ -258,7 +258,7 @@ pub fn already_initialized(install: &Install) -> Vec<Line> {
 
 /// How many files of a download are done, for the progress line.
 pub fn files_done(done: usize, total: usize) -> String {
-    format!("files {done}/{total}")
+    format!("{done}/{total}")
 }
 
 /// The progress of a download as a plain line: the bytes done of `total`, the bytes per second,
@@ -600,9 +600,9 @@ mod tests {
         let line = |done, total| progress(done, total, 2048, &files_done(1, 3));
         assert_eq!(
             line(1 << 20, 4 << 20),
-            "25% 1.00 MiB / 4.00 MiB, 2.00 KiB/s, files 1/3"
+            "25% 1.00 MiB / 4.00 MiB, 2.00 KiB/s, 1/3"
         );
-        assert_eq!(line(0, 0), "100% 0 B / 0 B, 2.00 KiB/s, files 1/3");
+        assert_eq!(line(0, 0), "100% 0 B / 0 B, 2.00 KiB/s, 1/3");
     }
 
     #[test]

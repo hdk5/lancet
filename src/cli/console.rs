@@ -26,7 +26,9 @@ pub const LABEL_WIDTH: usize = 12;
 const BAR_WIDTH: u16 = 30;
 
 /// The most the rest of the progress line takes.
-const NUMBERS_WIDTH: u16 = 84;
+// With all parts at their longest, for less than 100 GiB and 100,000 files:
+//  Downloading 100%   1023.99 MiB/99.99 GiB  1023.99 KiB/s  ETA 89m  99999/99999
+const NUMBERS_WIDTH: u16 = 78;
 
 pub struct Console {
     verbose: bool,
@@ -185,14 +187,18 @@ impl Console {
         let bar = ProgressBar::new(work.total).with_position(work.done());
         let file_lines = (self.verbose && !bar.is_hidden()).then(FileLines::default);
         let (_, columns) = Term::stderr().size();
-        // On a narrow terminal, the bar gets the room that's left, and the label none.
-        let start = match columns < BAR_WIDTH + NUMBERS_WIDTH {
-            true => "{percent:>3}% {wide_bar:.cyan/dim}".into(),
-            false => format!(
-                "{{label:>{LABEL_WIDTH}.cyan.bright.bold}} {{percent:>3}}% {{bar:{BAR_WIDTH}.cyan/dim}}"
-            ),
-        };
-        let numbers = "{binary_bytes}/{binary_total_bytes}  {speed}  ETA {time_left}  {msg}";
+        let mut template = format!("{{label:>{LABEL_WIDTH}.cyan.bright.bold}} {{percent:>3}}%");
+        // On a narrow terminal, the bar gets the room that's left. If that could be none, there's no
+        // bar at all.
+        if columns >= NUMBERS_WIDTH + BAR_WIDTH {
+            template += &format!(" {{bar:{BAR_WIDTH}.cyan/dim}}");
+        } else if columns >= NUMBERS_WIDTH {
+            template += " {wide_bar:.cyan/dim}";
+        }
+        template += "  {binary_bytes}/{binary_total_bytes}  {speed}  ETA {time_left}  {msg}";
+        if file_lines.is_some() {
+            template += "\n{files}";
+        }
         // The bar's own speed and time left would mix those of the check and the download.
         let key = |write: fn(&Work, &mut dyn fmt::Write) -> fmt::Result| {
             let work = work.clone();
@@ -200,10 +206,6 @@ impl Console {
                 let _ = write(&work, out);
             }
         };
-        let mut template = format!("{start}  {numbers}");
-        if file_lines.is_some() {
-            template += "\n{files}";
-        }
         let files_key = file_lines.clone().unwrap_or_default();
         // Characters that the usual Windows console fonts have, and that tell the two parts of the
         // bar apart without colors.
