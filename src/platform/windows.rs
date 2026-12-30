@@ -320,21 +320,27 @@ mod tests {
 
     #[test]
     fn started_through_the_shell() {
-        // cmd.exe needs no administrator rights, so the shell starts it without a prompt.
-        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
-        let args: Vec<OsString> = ["/c", "exit", "3"].map(OsString::from).into();
-        let mut process = start_elevated(cmd.as_os_str(), &args, &std::env::temp_dir())
+        // wscript.exe needs no administrator rights, so the shell starts it without a prompt. A
+        // console program would open a window here.
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let wscript = system.join(r"System32\wscript.exe");
+        let dir = std::env::temp_dir().join(format!("lancet-test-{}-shell", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("exit.js"), "WScript.Quit(3)").unwrap();
+        let args = ["//B", "exit.js"].map(OsString::from);
+        let mut process = start_elevated(wscript.as_os_str(), &args, &dir)
             .unwrap()
-            .expect("a handle for cmd.exe");
+            .expect("a handle for wscript.exe");
         let started = std::time::Instant::now();
         let status = loop {
             if let Some(status) = process.try_wait().unwrap() {
                 break status;
             }
-            assert!(started.elapsed().as_secs() < 30, "cmd.exe didn't exit");
+            assert!(started.elapsed().as_secs() < 30, "wscript.exe didn't exit");
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
         assert_eq!(status.code(), Some(3));
+        fs::remove_dir_all(&dir).unwrap();
         assert!(requires_elevation(&io::Error::from_raw_os_error(740)));
         assert!(!requires_elevation(&io::Error::from_raw_os_error(2)));
     }
