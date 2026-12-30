@@ -211,7 +211,7 @@ impl Console {
                 let _ = write(&work, out);
             }
         };
-        let file_lines_key = file_lines.clone().unwrap_or_default();
+        let file_lines_key = file_lines.clone();
         // Characters that the usual Windows console fonts have, and that tell the two parts of the
         // bar apart without colors.
         bar.set_style(
@@ -236,7 +236,10 @@ impl Console {
                 .with_key(
                     "file_lines",
                     move |_: &ProgressState, out: &mut dyn fmt::Write| {
-                        let _ = out.write_str(&file_lines_key.text());
+                        let file_lines = file_lines_key
+                            .as_ref()
+                            .expect("only in the template with -v");
+                        let _ = out.write_str(&file_lines.text());
                     },
                 )
                 .progress_chars("━╸─"),
