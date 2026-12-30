@@ -177,7 +177,7 @@ fn update(api: &Api, game: &GameConfig, install: &Install, report: &dyn Report) 
     if install.installed.is_none() {
         plan.download = files.iter().collect();
     }
-    check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
+    check_download(&likely, plan.delete.len(), dir, report)?;
     apply(api, game, &release, &plan, dir, report)?;
     report.event(Event::Done);
     Ok(())
@@ -208,16 +208,15 @@ fn likely_downloads<'a>(plan: &Plan<'a>, old: &[GameFile], dir: &Path) -> Vec<&'
     }
 }
 
-/// Reports what will likely be downloaded, of `total` files, and how many files will be deleted,
-/// and stops if the download doesn't fit on the drive.
+/// Reports what will likely be downloaded, and how many files will be deleted, and stops if the
+/// download doesn't fit on the drive.
 fn check_download(
     likely: &[&GameFile],
-    total: usize,
     delete: usize,
     dir: &Path,
     report: &dyn Report,
 ) -> Result<()> {
-    let download = size_of(likely, total, dir);
+    let download = size_of(likely, dir);
     let free = free_space(dir);
     report.event(Event::Planned {
         download,
@@ -227,11 +226,10 @@ fn check_download(
     check_space(download.bytes, free)
 }
 
-/// How much there is to download for `files`, of the game's `total` files.
-fn size_of(files: &[&GameFile], total: usize, dir: &Path) -> DownloadSize {
+/// How much there is to download for `files`.
+fn size_of(files: &[&GameFile], dir: &Path) -> DownloadSize {
     DownloadSize {
         files: files.len(),
-        total,
         bytes: download_size(dir, files),
     }
 }
@@ -316,7 +314,7 @@ fn verify(api: &Api, install: &Install, report: &dyn Report) -> Result<()> {
     let mut plan = plan(&files, &old, dir);
     let likely = likely_downloads(&plan, &old, dir);
     plan.download = files.iter().collect();
-    check_download(&likely, files.len(), plan.delete.len(), dir, report)?;
+    check_download(&likely, plan.delete.len(), dir, report)?;
     let downloaded = apply(api, &game, &release, &plan, dir, report)?;
     report.event(Event::Verified {
         files: files.len(),
@@ -348,7 +346,7 @@ impl Latest<'_> {
         let old = old_list(&self.api, &self.game, &files, self.dir, self.report)?;
         let plan = plan(&files, &old, self.dir);
         let likely = likely_downloads(&plan, &old, self.dir);
-        Ok(size_of(&likely, files.len(), self.dir))
+        Ok(size_of(&likely, self.dir))
     }
 }
 

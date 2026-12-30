@@ -136,11 +136,10 @@ pub enum Event<'a> {
     },
 }
 
-/// How much there is to download: `files` of the game's `total` files.
+/// How much there is to download.
 #[derive(Clone, Copy)]
 pub struct DownloadSize {
     pub files: usize,
-    pub total: usize,
     pub bytes: u64,
 }
 

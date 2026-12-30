@@ -442,12 +442,7 @@ fn planned(download: &DownloadSize, free: Option<u64>, delete: usize) -> Vec<Lin
 }
 
 fn download_size(size: &DownloadSize) -> String {
-    format!(
-        "{} (files: {} of {})",
-        BinaryBytes(size.bytes),
-        size.files,
-        size.total
-    )
+    format!("{} (files: {})", BinaryBytes(size.bytes), size.files)
 }
 
 fn damage_text(damage: Damage) -> String {
@@ -699,24 +694,17 @@ mod tests {
 
     #[test]
     fn planned_lines() {
-        let size = |files| DownloadSize {
-            files,
-            total: 3172,
-            bytes: 2048,
-        };
+        let size = |files| DownloadSize { files, bytes: 2048 };
         assert_eq!(
             planned(&size(1), Some(1024), 2),
             [
-                line(
-                    "Download",
-                    "2.00 KiB (files: 1 of 3172), free space: 1.00 KiB"
-                ),
+                line("Download", "2.00 KiB (files: 1), free space: 1.00 KiB"),
                 line("Delete", "files: 2")
             ]
         );
         assert_eq!(
             planned(&size(1), None, 0),
-            [line("Download", "2.00 KiB (files: 1 of 3172)")]
+            [line("Download", "2.00 KiB (files: 1)")]
         );
         assert_eq!(planned(&size(0), Some(1024), 0), []);
     }
