@@ -37,6 +37,9 @@ unnecessary_safety_comment = "warn"
 # Release builds only: a smaller binary, at the cost of slower builds. lancet never catches
 # panics, and the OS releases its lock file on exit, so aborting on a panic loses nothing.
 [profile.release]
+# Almost a third smaller, and nothing measurably slower: lancet mostly waits for the disk and the
+# server.
+opt-level = "s"
 strip = true
 lto = true
 codegen-units = 1
