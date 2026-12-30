@@ -4,8 +4,7 @@
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -41,12 +40,10 @@ struct Download {
     /// Drawn along with the bar. Only with `-v`, on a terminal.
     file_lines: Option<FileLines>,
     work: Work,
-    /// Set when the download ends, to stop the plain-line thread.
-    finished: Arc<AtomicBool>,
 }
 
-/// What there is to check and to download. Both go on at once at very different speeds, so each is
-/// a hidden bar of its own, for its speed and time left. Neither ever goes back.
+/// What there is to check and to download. The check and the download go on at once at very different
+/// speeds, so each is a hidden bar of its own, for its speed and time left. No bar ever goes back.
 #[derive(Clone)]
 struct Work {
     /// The size of all files, also what was found downloaded.
@@ -258,16 +255,14 @@ impl Console {
                 .progress_chars("━╸─"),
         );
         bar.enable_steady_tick(Duration::from_millis(200));
-        let finished = Arc::new(AtomicBool::new(false));
         if bar.is_hidden() {
-            let (work, finished) = (work.clone(), finished.clone());
-            thread::spawn(move || report_periodically(&work, &finished));
+            let (bar, work) = (bar.clone(), work.clone());
+            thread::spawn(move || report_periodically(&bar, &work));
         }
         *self.download.lock().unwrap() = Some(Download {
             bar,
             file_lines,
             work,
-            finished,
         });
     }
 
@@ -326,7 +321,6 @@ impl Report for Console {
             }
             Progress::Finished => {
                 if let Some(d) = self.download.lock().unwrap().take() {
-                    d.finished.store(true, Ordering::Relaxed);
                     d.bar.finish_and_clear();
                 }
             }
@@ -344,12 +338,12 @@ pub fn pause_if_own() {
 }
 
 /// When output isn't a terminal, the bar is hidden: print a plain line every 5 seconds instead.
-fn report_periodically(work: &Work, finished: &AtomicBool) {
+fn report_periodically(bar: &ProgressBar, work: &Work) {
     let mut ticks = 0;
-    while !finished.load(Ordering::Relaxed) {
+    while !bar.is_finished() {
         thread::sleep(Duration::from_millis(100));
         ticks += 1;
-        if ticks % 50 == 0 && !finished.load(Ordering::Relaxed) {
+        if ticks % 50 == 0 && !bar.is_finished() {
             let line = text::progress(work.done(), work.total, work.speed(), &work.files_done());
             let _ = writeln!(io::stderr(), "{:>LABEL_WIDTH$} {line}", work.label());
         }
