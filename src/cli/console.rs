@@ -15,7 +15,7 @@ use indicatif::{
 };
 
 use super::file_lines::FileLines;
-use super::text::{self, Line, Message};
+use super::text::{self, Kind, Line, Message};
 use crate::core::{Error, Event, Progress, Report};
 use crate::platform;
 
@@ -136,13 +136,26 @@ impl Console {
 
     /// Shows normal output.
     pub fn status(&self, lines: &[Line]) {
-        let label_style = Style::new().green().bright().bold();
-        let note_style = Style::new().dim();
         let lines = lines.iter().map(|line| {
+            let label_style = match line.kind {
+                Kind::Fact | Kind::Problem => Style::new().bold(),
+                Kind::Step => Style::new().cyan().bright().bold(),
+                Kind::Done => Style::new().green().bright().bold(),
+            };
+            let value_style = match line.kind {
+                Kind::Problem => Style::new().yellow().bright(),
+                Kind::Fact | Kind::Step | Kind::Done => Style::new(),
+            };
+            let note_style = match line.note_kind {
+                Kind::Fact => Style::new().dim(),
+                Kind::Step => Style::new().cyan().bright().dim(),
+                Kind::Done => Style::new().green().bright().dim(),
+                Kind::Problem => Style::new().yellow().bright().dim(),
+            };
             let label = label_style.apply_to(format!("{:>LABEL_WIDTH$}", line.label));
             let mut text = label.to_string();
             if !line.value.is_empty() {
-                text = format!("{text} {}", line.value);
+                text = format!("{text} {}", value_style.apply_to(&line.value));
             }
             if let Some(note) = &line.note {
                 text = format!("{text} {}", note_style.apply_to(format!("({note})")));

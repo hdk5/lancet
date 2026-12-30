@@ -24,18 +24,56 @@ const FAILED_SHOWN: usize = 10;
 /// A line of normal output: a label, its value, and sometimes a note.
 #[derive(PartialEq, Eq, Debug)]
 pub struct Line {
+    pub kind: Kind,
     /// Up to 12 characters.
     pub label: &'static str,
     pub value: String,
-    /// What explains the value, without being part of it: shown muted, in parentheses.
+    /// What explains the value, without being part of it: shown in parentheses.
     pub note: Option<String>,
+    pub note_kind: Kind,
+}
+
+/// What a line or its note tells, for the color of the label, the value or the note.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// What is so, or is planned.
+    Fact,
+    /// What lancet does next.
+    Step,
+    /// What has been done, or didn't need to be.
+    Done,
+    /// What isn't as it should be.
+    Problem,
 }
 
 fn line(label: &'static str, value: impl Into<String>) -> Line {
     Line {
+        kind: Kind::Fact,
         label,
         value: value.into(),
         note: None,
+        note_kind: Kind::Fact,
+    }
+}
+
+fn step(label: &'static str, value: impl Into<String>) -> Line {
+    Line {
+        kind: Kind::Step,
+        ..line(label, value)
+    }
+}
+
+fn done(label: &'static str, value: impl Into<String>) -> Line {
+    Line {
+        kind: Kind::Done,
+        ..line(label, value)
+    }
+}
+
+fn problem(label: &'static str, value: impl Into<String>) -> Line {
+    Line {
+        kind: Kind::Problem,
+        ..line(label, value)
     }
 }
 
@@ -45,6 +83,10 @@ impl Line {
             note: Some(note.into()),
             ..self
         }
+    }
+
+    fn with_note_kind(self, note_kind: Kind) -> Self {
+        Line { note_kind, ..self }
     }
 }
 
@@ -84,9 +126,9 @@ pub fn file_label(state: &FileState) -> String {
 /// The message for an event.
 pub fn event(event: &Event) -> Message {
     use Message::*;
-    let status = |label, value| Status(vec![line(label, value)]);
+    let status = |line| Status(vec![line]);
     match event {
-        Event::CheckingForUpdates => status("Checking", "for updates".into()),
+        Event::CheckingForUpdates => status(step("Checking", "for updates")),
         Event::LauncherVersion { version, url } => Detail(line(
             "Launcher",
             format!("official version {version}, from {url}"),
@@ -121,17 +163,17 @@ pub fn event(event: &Event) -> Message {
 
         Event::NoUpdateCheck(e) => Warning(format!("couldn't check for updates: {}", error(e))),
         Event::UpToDate { server, version } => {
-            status("Up to date", format!("{} {version}", server.tag))
+            status(done("Up to date", format!("{} {version}", server.tag)))
         }
-        Event::Repairing(damage) => status(
+        Event::Repairing(damage) => status(step(
             "Repairing",
             format!("the install ({})", damage_text(*damage)),
-        ),
+        )),
         Event::Updating { server, from, to } => {
-            status("Updating", format!("{} {from} -> {to}", server.tag))
+            status(step("Updating", format!("{} {from} -> {to}", server.tag)))
         }
         Event::Installing { server, version } => {
-            status("Installing", format!("{} {version}", server.tag))
+            status(step("Installing", format!("{} {version}", server.tag)))
         }
         Event::Verifying {
             server,
@@ -142,9 +184,9 @@ pub fn event(event: &Event) -> Message {
             let tag = server.tag;
             let mut lines = Vec::new();
             if let Some(from) = from {
-                lines.push(line("Updating", format!("{tag} {from} -> {to}")));
+                lines.push(step("Updating", format!("{tag} {from} -> {to}")));
             }
-            lines.push(line("Checking", format!("{tag} {to} (files: {files})")));
+            lines.push(step("Checking", format!("{tag} {to} (files: {files})")));
             Status(lines)
         }
         Event::Planned {
@@ -152,7 +194,7 @@ pub fn event(event: &Event) -> Message {
             free,
             delete,
         } => Status(planned(download, *free, *delete)),
-        Event::Done => status("Done", String::new()),
+        Event::Done => status(done("Done", "")),
         Event::Verified {
             files,
             downloaded,
@@ -162,19 +204,19 @@ pub fn event(event: &Event) -> Message {
                 true => format!("files: {files}, downloaded: {downloaded}"),
                 false => format!("files: {files}, repaired: {downloaded}"),
             };
-            status("Checked", text)
+            status(done("Checked", text))
         }
 
-        Event::AlreadyInPlace { path } => FileDetail(line("In place", shown(path))),
+        Event::AlreadyInPlace { path } => FileDetail(done("In place", shown(path))),
         Event::Downloading { path, url } => {
-            FileDetail(line("Downloading", format!("{} from {url}", shown(path))))
+            FileDetail(step("Downloading", format!("{} from {url}", shown(path))))
         }
-        Event::PartialTooBig { path } => FileDetail(line(
+        Event::PartialTooBig { path } => FileDetail(step(
             "Restarting",
             format!("{}: the .tmp is too big", shown(path)),
         )),
         Event::CantResume { path } => {
-            FileDetail(line("Restarting", format!("{}: can't resume", shown(path))))
+            FileDetail(step("Restarting", format!("{}: can't resume", shown(path))))
         }
         Event::DownloadFailed {
             path,
@@ -192,18 +234,18 @@ pub fn event(event: &Event) -> Message {
         } => Warning(format!(
             "retrying failed downloads: {files} (round {round} of {rounds})"
         )),
-        Event::Downloaded { bytes, time } => status(
+        Event::Downloaded { bytes, time } => status(done(
             "Downloaded",
             format!("{} in {}", BinaryBytes(*bytes), duration(*time)),
-        ),
+        )),
 
-        Event::DeletedFile { path } => Detail(line("Deleted", shown(path))),
-        Event::Deleted { files, bytes } => status(
+        Event::DeletedFile { path } => Detail(done("Deleted", shown(path))),
+        Event::Deleted { files, bytes } => status(done(
             "Deleted",
             format!("files: {files} ({})", BinaryBytes(*bytes)),
-        ),
+        )),
 
-        Event::Starting(command) => status("Starting", command_line(command)),
+        Event::Starting(command) => status(step("Starting", command_line(command))),
         Event::NeedsElevation => {
             Note("the game needs administrator rights: Windows will ask for them".into())
         }
@@ -226,7 +268,9 @@ fn location(dir: &Path) -> Line {
 pub fn found(install: &Install) -> Vec<Line> {
     let mut location = location(&install.dir);
     if install.installed.is_none() {
-        location = location.with_note("incomplete");
+        location = location
+            .with_note("incomplete")
+            .with_note_kind(Kind::Problem);
     }
     vec![server_line(install.server), location]
 }
@@ -241,7 +285,7 @@ pub fn initialized(install: &Install, source: &ServerSource, new_folder: bool) -
     vec![
         server_line(install.server).with_note(server_source(source)),
         location,
-        line("Initialized", install.server.tag),
+        done("Initialized", install.server.tag),
         line(
             "Next",
             "`lancet launch` to download and start the game, `lancet update` to only download it",
@@ -252,7 +296,7 @@ pub fn initialized(install: &Install, source: &ServerSource, new_folder: bool) -
 /// There was an install already, so no new one was started.
 pub fn already_initialized(install: &Install) -> Vec<Line> {
     let mut lines = found(install);
-    lines.push(line("Unchanged", install.server.tag).with_note("already initialized"));
+    lines.push(done("Unchanged", install.server.tag).with_note("already initialized"));
     lines
 }
 
@@ -409,13 +453,17 @@ pub fn status_installed(install: &Install) -> Line {
 
 /// The latest version, for the status.
 pub fn status_latest(version: &str, up_to_date: bool) -> Line {
-    let note = if up_to_date { " (up to date)" } else { "" };
-    line("Latest", format!("{version}{note}"))
+    let latest = line("Latest", version);
+    if up_to_date {
+        latest.with_note("up to date").with_note_kind(Kind::Done)
+    } else {
+        latest
+    }
 }
 
 /// Why the status has no latest version.
 pub fn status_no_latest(e: &Error) -> Line {
-    line("Latest", format!("couldn't check: {}", error(e)))
+    problem("Latest", format!("couldn't check: {}", error(e)))
 }
 
 /// What an update would download, for the status.
@@ -639,7 +687,7 @@ mod tests {
             [
                 line("Server", "JP").with_note("from locale ja-JP"),
                 line("Location", "games").with_note("new folder"),
-                line("Initialized", "Arknights_JP")
+                done("Initialized", "Arknights_JP")
             ]
         );
         assert_eq!(
@@ -653,8 +701,10 @@ mod tests {
             already_initialized(&install),
             [
                 line("Server", "JP"),
-                line("Location", "games").with_note("incomplete"),
-                line("Unchanged", "Arknights_JP").with_note("already initialized")
+                line("Location", "games")
+                    .with_note("incomplete")
+                    .with_note_kind(Kind::Problem),
+                done("Unchanged", "Arknights_JP").with_note("already initialized")
             ]
         );
     }
@@ -683,11 +733,18 @@ mod tests {
         );
         assert_eq!(
             shown(None),
-            (location().with_note("incomplete"), line("Installed", "-"))
+            (
+                location()
+                    .with_note("incomplete")
+                    .with_note_kind(Kind::Problem),
+                line("Installed", "-")
+            )
         );
         assert_eq!(
             status_latest("43.0.0", true),
-            line("Latest", "43.0.0 (up to date)")
+            line("Latest", "43.0.0")
+                .with_note("up to date")
+                .with_note_kind(Kind::Done)
         );
         assert_eq!(status_latest("43.0.0", false), line("Latest", "43.0.0"));
     }
