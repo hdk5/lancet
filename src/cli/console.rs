@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -41,8 +41,6 @@ struct Download {
     /// Drawn along with the bar. Only with `-v`, on a terminal.
     file_lines: Option<FileLines>,
     work: Work,
-    files: usize,
-    done: AtomicUsize,
     /// Set when the download ends, to stop the plain-line thread.
     finished: Arc<AtomicBool>,
 }
@@ -53,16 +51,19 @@ struct Download {
 struct Work {
     /// The size of all files, also what was found downloaded.
     total: u64,
+    /// Only counts, but as a bar too, so that clones share the count.
+    files: ProgressBar,
     check: ProgressBar,
     download: ProgressBar,
 }
 
 impl Work {
-    fn new(total: u64, to_check: u64, to_download: u64) -> Self {
+    fn new(files: usize, total: u64, to_check: u64, to_download: u64) -> Self {
         let hidden =
-            |bytes| ProgressBar::with_draw_target(Some(bytes), ProgressDrawTarget::hidden());
+            |length| ProgressBar::with_draw_target(Some(length), ProgressDrawTarget::hidden());
         Work {
             total,
+            files: hidden(files as u64),
             check: hidden(to_check),
             download: hidden(to_download),
         }
@@ -114,6 +115,10 @@ impl Work {
             }
         }
         Some(longest)
+    }
+
+    fn files_done(&self) -> String {
+        text::files_done(self.files.position(), self.files.length().unwrap_or(0))
     }
 }
 
@@ -183,7 +188,7 @@ impl Console {
         }
     }
 
-    fn start(&self, files: usize, work: Work) {
+    fn start(&self, work: Work) {
         let bar = ProgressBar::new(work.total).with_position(work.done());
         let file_lines = (self.verbose && !bar.is_hidden()).then(FileLines::default);
         let (_, columns) = Term::stderr().size();
@@ -195,9 +200,9 @@ impl Console {
         } else if columns >= NUMBERS_WIDTH {
             template += " {wide_bar:.cyan/dim}";
         }
-        template += "  {binary_bytes}/{binary_total_bytes}  {speed}  ETA {time_left}  {msg}";
+        template += "  {binary_bytes}/{binary_total_bytes}  {speed}  ETA {time_left}  {files_done}";
         if file_lines.is_some() {
-            template += "\n{files}";
+            template += "\n{file_lines}";
         }
         // The bar's own speed and time left would mix those of the check and the download.
         let key = |write: fn(&Work, &mut dyn fmt::Write) -> fmt::Result| {
@@ -206,7 +211,7 @@ impl Console {
                 let _ = write(&work, out);
             }
         };
-        let files_key = file_lines.clone().unwrap_or_default();
+        let file_lines_key = file_lines.clone().unwrap_or_default();
         // Characters that the usual Windows console fonts have, and that tell the two parts of the
         // bar apart without colors.
         bar.set_style(
@@ -225,26 +230,27 @@ impl Console {
                     }),
                 )
                 .with_key(
-                    "files",
+                    "files_done",
+                    key(|work, out| out.write_str(&work.files_done())),
+                )
+                .with_key(
+                    "file_lines",
                     move |_: &ProgressState, out: &mut dyn fmt::Write| {
-                        let _ = out.write_str(&files_key.text());
+                        let _ = out.write_str(&file_lines_key.text());
                     },
                 )
                 .progress_chars("━╸─"),
         );
-        bar.set_message(text::files_done(0, files));
         bar.enable_steady_tick(Duration::from_millis(200));
         let finished = Arc::new(AtomicBool::new(false));
         if bar.is_hidden() {
-            let (bar, work, finished) = (bar.clone(), work.clone(), finished.clone());
-            thread::spawn(move || report_periodically(&bar, &work, &finished));
+            let (work, finished) = (work.clone(), finished.clone());
+            thread::spawn(move || report_periodically(&work, &finished));
         }
         *self.download.lock().unwrap() = Some(Download {
             bar,
             file_lines,
             work,
-            files,
-            done: AtomicUsize::new(0),
             finished,
         });
     }
@@ -290,14 +296,11 @@ impl Report for Console {
                 bytes,
                 to_check,
                 to_download,
-            } => self.start(files, Work::new(bytes, to_check, to_download)),
+            } => self.start(Work::new(files, bytes, to_check, to_download)),
             Progress::Checked(n) => self.with_bar(|d| d.work.check.inc(n)),
             Progress::Received(n) => self.with_bar(|d| d.work.download.inc(n)),
             Progress::MoreToDownload(n) => self.with_bar(|d| d.work.more_to_download(n)),
-            Progress::FileDone => self.with_bar(|d| {
-                let done = d.done.fetch_add(1, Ordering::Relaxed) + 1;
-                d.bar.set_message(text::files_done(done, d.files));
-            }),
+            Progress::FileDone => self.with_bar(|d| d.work.files.inc(1)),
             Progress::File { path, size, step } => {
                 if let Some(d) = &*self.download.lock().unwrap()
                     && let Some(file_lines) = &d.file_lines
@@ -325,13 +328,13 @@ pub fn pause_if_own() {
 }
 
 /// When output isn't a terminal, the bar is hidden: print a plain line every 5 seconds instead.
-fn report_periodically(bar: &ProgressBar, work: &Work, finished: &AtomicBool) {
+fn report_periodically(work: &Work, finished: &AtomicBool) {
     let mut ticks = 0;
     while !finished.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
         ticks += 1;
         if ticks % 50 == 0 && !finished.load(Ordering::Relaxed) {
-            let line = text::progress(work.done(), work.total, work.speed(), &bar.message());
+            let line = text::progress(work.done(), work.total, work.speed(), &work.files_done());
             let _ = writeln!(io::stderr(), "{:>LABEL_WIDTH$} {line}", work.label());
         }
     }
@@ -346,7 +349,7 @@ mod tests {
     #[test]
     fn work_done_and_left() {
         // 10 of 100 bytes are in a .tmp.
-        let work = Work::new(100, 40, 50);
+        let work = Work::new(3, 100, 40, 50);
         assert_eq!((work.done(), work.label()), (10, "Downloading"));
         // A damaged file moves from one to the other.
         work.more_to_download(15);
@@ -360,9 +363,17 @@ mod tests {
     }
 
     #[test]
+    fn clones_share_the_file_count() {
+        let work = Work::new(3, 100, 40, 50);
+        let clone = work.clone();
+        work.files.inc(1);
+        assert_eq!(clone.files_done(), "1/3");
+    }
+
+    #[test]
     fn speed_and_time_left() {
         let started = Instant::now();
-        let work = Work::new(1_000_000, 1_000_000, 0);
+        let work = Work::new(1, 1_000_000, 1_000_000, 0);
         assert_eq!(work.time_left(), None);
         thread::sleep(Duration::from_millis(300));
         work.check.inc(900_000);

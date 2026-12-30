@@ -257,7 +257,7 @@ pub fn already_initialized(install: &Install) -> Vec<Line> {
 }
 
 /// How many files of a download are done, for the progress line.
-pub fn files_done(done: usize, total: usize) -> String {
+pub fn files_done(done: u64, total: u64) -> String {
     format!("{done}/{total}")
 }
 
