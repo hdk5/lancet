@@ -125,8 +125,10 @@ pub fn detach(command: &mut Command) -> &mut Command {
     // The child inherits every inheritable handle, so it would also keep a pipe lancet writes to
     // open until it exits. lancet's own input and output aren't needed by anything it starts.
     for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: no pointers are passed.
+        let handle = unsafe { GetStdHandle(std_handle) };
         // SAFETY: changing a flag of one of our own handles; failures (no such handle) are harmless.
-        unsafe { SetHandleInformation(GetStdHandle(std_handle), HANDLE_FLAG_INHERIT, 0) };
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
     }
     command
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
@@ -255,44 +257,48 @@ pub fn console_is_own() -> bool {
 /// them.
 pub(super) fn running_exes() -> Vec<(u32, PathBuf)> {
     let mut exes = Vec::new();
-    // SAFETY: plain calls with valid arguments; the entry's dwSize is set as the API requires, and
-    // the handle is invalid, or open and ours to close.
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        let Ok(snapshot) = OwnedHandle::try_from(HandleOrInvalid::from_raw_handle(snapshot)) else {
-            return exes;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry) != 0;
-        while more {
-            if let Some(exe) = process_exe(entry.th32ProcessID) {
-                exes.push((entry.th32ProcessID, exe));
-            }
-            more = Process32NextW(snapshot.as_raw_handle(), &mut entry) != 0;
+    // SAFETY: no pointers are passed.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    // SAFETY: invalid, or an open handle that is ours to close.
+    let snapshot = unsafe { HandleOrInvalid::from_raw_handle(snapshot) };
+    let Ok(snapshot) = OwnedHandle::try_from(snapshot) else {
+        return exes;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the handle is open, and the entry's dwSize is set as the API requires.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        if let Some(exe) = process_exe(entry.th32ProcessID) {
+            exes.push((entry.th32ProcessID, exe));
         }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
     }
     exes
 }
 
 /// The full path of a process's executable, if the process may be queried.
 fn process_exe(pid: u32) -> Option<PathBuf> {
-    // SAFETY: the handle is null, or open and ours to close; the buffer and its length match.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        let process = OwnedHandle::try_from(HandleOrNull::from_raw_handle(process)).ok()?;
-        let mut buf = [0u16; 32768];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
+    // SAFETY: no pointers are passed.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    // SAFETY: null, or an open handle that is ours to close.
+    let process = unsafe { HandleOrNull::from_raw_handle(process) };
+    let process = OwnedHandle::try_from(process).ok()?;
+    let mut buf = [0u16; 32768];
+    let mut len = buf.len() as u32;
+    // SAFETY: the handle is open, and the buffer and its length match.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
             process.as_raw_handle(),
             PROCESS_NAME_WIN32,
             buf.as_mut_ptr(),
             &mut len,
-        );
-        (ok != 0).then(|| OsString::from_wide(&buf[..len as usize]).into())
-    }
+        )
+    };
+    (ok != 0).then(|| OsString::from_wide(&buf[..len as usize]).into())
 }
 
 #[cfg(test)]

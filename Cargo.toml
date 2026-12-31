@@ -29,8 +29,9 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Glob
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 
 # Every `unsafe` block has to say why it's sound, in a `// SAFETY:` comment, and only those may
-# have one.
+# have one. A block has a single unsafe operation, so that the comment is about just that one.
 [lints.clippy]
+multiple_unsafe_ops_per_block = "warn"
 undocumented_unsafe_blocks = "warn"
 unnecessary_safety_comment = "warn"
 
