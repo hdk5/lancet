@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
 
 # Actions are pinned to a commit, so they can't change under us. Caches are saved
-# only from the default branch; other branches, pull requests and release tags reuse them.
+# only from the default branch; other branches and pull requests reuse them, releases don't.
 
 jobs:
   windows:

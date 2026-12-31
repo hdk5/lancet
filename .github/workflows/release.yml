@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 # Actions are pinned to a commit; the job that writes the release uses only GitHub's own. The
-# builds reuse CI's caches without saving their own.
+# builds don't use CI's caches: everything is compiled from what the tagged commit names.
 
 jobs:
   check:
@@ -38,10 +38,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: windows
-          save-if: false
       - name: Test
         run: cargo test --locked
       - name: Build
@@ -67,10 +63,6 @@ jobs:
         with:
           toolchain: stable
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: linux
-          save-if: false
       - name: Test
         run: cargo test --locked --target x86_64-unknown-linux-musl
       - name: Build
@@ -91,6 +83,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # For the attestation: to prove which workflow this is, and to store it.
+      id-token: write
+      attestations: write
     steps:
       # An artifact uploaded unzipped is downloaded by its file's name.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -101,13 +96,33 @@ jobs:
         with:
           name: lancet-linux-x86_64
           path: dist
+      # Signed by GitHub: these files were built by this workflow, from this commit. The release
+      # notes tell how to check that.
+      - name: Attest where the executables come from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          # Goes above the generated notes. Each command is a single line, to work in any shell.
+          NOTES: |
+            ## Checking a download
+
+            Both files were built from commit ${{ github.sha }}. To check that, log in to the [GitHub CLI](https://cli.github.com) and run the command for yours.
+
+            Windows:
+            ```
+            gh attestation verify lancet-windows-x86_64.exe --repo ${{ github.repository }} --source-digest ${{ github.sha }} --deny-self-hosted-runners
+            ```
+            Linux:
+            ```
+            gh attestation verify lancet-linux-x86_64 --repo ${{ github.repository }} --source-digest ${{ github.sha }} --deny-self-hosted-runners
+            ```
         run: |
           cd dist
           files="lancet-windows-x86_64.exe lancet-linux-x86_64"
           sha256sum $files > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" $files SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "lancet $GITHUB_REF_NAME" --generate-notes
+            --title "lancet $GITHUB_REF_NAME" --notes "$NOTES" --generate-notes

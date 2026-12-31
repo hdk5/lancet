@@ -19,9 +19,15 @@ Download from the [Releases page](https://github.com/hdk5/lancet/releases/latest
   chmod +x lancet-linux-x86_64
   ```
 
-`SHA256SUMS` lists the checksums of both downloads.
+`SHA256SUMS` lists the checksums of both downloads. GitHub also signs an attestation that they were built by this repository's GitHub Actions. To check that, log in to the [GitHub CLI](https://cli.github.com) and run this with the name of your download:
 
-Development builds, made from every commit to `master`, are on the [CI page](https://github.com/hdk5/lancet/actions/workflows/ci.yml?query=branch%3Amaster): open a run and download its files under "Artifacts". They carry the same names as the release files, but have no checksums, need a GitHub login, and expire after 90 days.
+```sh
+gh attestation verify lancet-windows-x86_64.exe --repo hdk5/lancet
+```
+
+This accepts a file built from any commit or branch. The notes of each release have a stricter command, which also checks the exact commit.
+
+Development builds, made from every commit to `master`, are on the [CI page](https://github.com/hdk5/lancet/actions/workflows/ci.yml?query=branch%3Amaster): open a run and download its files under "Artifacts". They carry the same names as the release files, but have no checksums or attestations, need a GitHub login, and expire after 90 days.
 
 The examples below call it `lancet`: rename the download to `lancet.exe` on Windows and `lancet` on Linux to match. Type `.\lancet.exe` or `./lancet` to run it from the folder you're in, or put it in a folder in your `PATH`, such as `~/.local/bin`.
 
