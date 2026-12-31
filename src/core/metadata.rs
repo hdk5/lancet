@@ -42,16 +42,18 @@ impl<T: Serialize> WithVc<T> {
 #[derive(Serialize)]
 struct Manifest<'a> {
     #[serde(flatten)]
-    info: WithVc<ManifestInfo<'a>>,
+    header: WithVc<ManifestHeader>,
     files: Vec<WithVc<ManifestEntry<'a>>>,
 }
 
-/// What `manifest.json` has besides the files.
-#[derive(Serialize)]
-struct ManifestInfo<'a> {
-    name: &'a str,
-    version: &'a str,
-    basis: &'a str,
+/// What `manifest.json` has besides the files. The server finds its file list by `version` and
+/// `basis`.
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct ManifestHeader {
+    pub name: String,
+    pub version: String,
+    /// The `game_latest_file_path` of that version.
+    pub basis: String,
 }
 
 /// One file of `manifest.json`, as written.
@@ -97,12 +99,12 @@ pub fn write_manifest(
             })
         })
         .collect();
-    let info = WithVc::new(ManifestInfo {
-        name: server.tag,
-        version: &game.game_latest_version,
-        basis: &game.game_latest_file_path,
+    let header = WithVc::new(ManifestHeader {
+        name: server.tag.into(),
+        version: game.game_latest_version.clone(),
+        basis: game.game_latest_file_path.clone(),
     });
-    let manifest = Manifest { info, files };
+    let manifest = Manifest { header, files };
     write_json(&dir.join(MANIFEST_FILE), &manifest)
 }
 
@@ -193,14 +195,6 @@ pub fn installed(dir: &Path, server: &Server) -> Option<Installed> {
         exe: config.name,
         params: config.params,
     })
-}
-
-/// The version a `manifest.json` is for. These two are what the server finds its file list by.
-#[derive(Deserialize, PartialEq, Eq, Debug)]
-pub struct ManifestHeader {
-    pub version: String,
-    /// The `game_latest_file_path` of that version.
-    pub basis: String,
 }
 
 /// The header of the local `manifest.json`, if its `vc` is valid.

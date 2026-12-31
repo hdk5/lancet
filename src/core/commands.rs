@@ -246,7 +246,7 @@ fn old_list(
     dir: &Path,
     report: &dyn Report,
 ) -> Result<Vec<GameFile>> {
-    if let Some(ManifestHeader { version, basis }) = metadata::manifest_header(dir) {
+    if let Some(ManifestHeader { version, basis, .. }) = metadata::manifest_header(dir) {
         if version == game.game_latest_version && basis == game.game_latest_file_path {
             return Ok(latest.to_vec());
         }
@@ -519,6 +519,7 @@ mod tests {
         assert_eq!(
             metadata::manifest_header(&dir),
             Some(ManifestHeader {
+                name: Server::EN.tag.into(),
                 version: game.game_latest_version.clone(),
                 basis: game.game_latest_file_path.clone(),
             })
