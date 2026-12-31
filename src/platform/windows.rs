@@ -5,14 +5,15 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle};
 use std::os::windows::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ELEVATION_REQUIRED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, HANDLE_FLAG_INHERIT,
+    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 
 use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
@@ -176,35 +177,30 @@ pub fn start_elevated(
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((!info.hProcess.is_null()).then_some(Process(info.hProcess)))
+    // SAFETY: null, or an open handle that is ours to close.
+    let process = unsafe { HandleOrNull::from_raw_handle(info.hProcess) };
+    Ok(OwnedHandle::try_from(process).ok().map(Process))
 }
 
 /// A program started by [`start_elevated`], by its process handle.
 #[derive(Debug)]
-pub struct Process(HANDLE);
+pub struct Process(OwnedHandle);
 
 impl Process {
     /// How it exited, if it has.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         // SAFETY: a process handle of ours, open until drop; a timeout of 0 doesn't block.
-        match unsafe { WaitForSingleObject(self.0, 0) } {
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
             WAIT_OBJECT_0 => {}
             WAIT_TIMEOUT => return Ok(None),
             _ => return Err(io::Error::last_os_error()),
         }
         let mut code = 0;
         // SAFETY: as above; the call writes one u32.
-        if unsafe { GetExitCodeProcess(self.0, &mut code) } == 0 {
+        if unsafe { GetExitCodeProcess(self.0.as_raw_handle(), &mut code) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Some(ExitStatus::from_raw(code)))
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // SAFETY: closing our own handle once.
-        unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -260,41 +256,41 @@ pub fn console_is_own() -> bool {
 pub(super) fn running_exes() -> Vec<(u32, PathBuf)> {
     let mut exes = Vec::new();
     // SAFETY: plain calls with valid arguments; the entry's dwSize is set as the API requires, and
-    // every handle opened here is closed here.
+    // the handle is invalid, or open and ours to close.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
+        let Ok(snapshot) = OwnedHandle::try_from(HandleOrInvalid::from_raw_handle(snapshot)) else {
             return exes;
-        }
+        };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry) != 0;
         while more {
             if let Some(exe) = process_exe(entry.th32ProcessID) {
                 exes.push((entry.th32ProcessID, exe));
             }
-            more = Process32NextW(snapshot, &mut entry) != 0;
+            more = Process32NextW(snapshot.as_raw_handle(), &mut entry) != 0;
         }
-        CloseHandle(snapshot);
     }
     exes
 }
 
 /// The full path of a process's executable, if the process may be queried.
 fn process_exe(pid: u32) -> Option<PathBuf> {
-    // SAFETY: the handle is checked and closed; the buffer and its length match.
+    // SAFETY: the handle is null, or open and ours to close; the buffer and its length match.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
+        let process = OwnedHandle::try_from(HandleOrNull::from_raw_handle(process)).ok()?;
         let mut buf = [0u16; 32768];
         let mut len = buf.len() as u32;
-        let ok =
-            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-        CloseHandle(process);
+        let ok = QueryFullProcessImageNameW(
+            process.as_raw_handle(),
+            PROCESS_NAME_WIN32,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
         (ok != 0).then(|| OsString::from_wide(&buf[..len as usize]).into())
     }
 }
@@ -348,10 +344,12 @@ mod tests {
     #[test]
     fn a_failed_wait_is_an_error() {
         // A handle that doesn't allow waiting for the process, here this one.
-        // SAFETY: no pointers are passed; `Process` closes the handle.
+        // SAFETY: no pointers are passed.
         let handle =
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
-        assert!(!handle.is_null());
+        // SAFETY: null, or an open handle that is ours to close.
+        let handle = unsafe { HandleOrNull::from_raw_handle(handle) };
+        let handle = OwnedHandle::try_from(handle).unwrap();
         let err = Process(handle).try_wait().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
