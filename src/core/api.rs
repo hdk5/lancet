@@ -18,12 +18,11 @@ use crate::core::server::Server;
 /// The salt the official launcher signs API requests with.
 const SALT: &str = "DE7108E9B2842FD460F4777702727869";
 
-/// The official launcher's version sent in signed requests when its update feed can't be read.
-const FALLBACK_LAUNCHER_VERSION: &str = "1.8.1";
-
-/// How long reading the update feed may take in all. It's only for the version above, so a slow
-/// connection shouldn't hold everything else up.
-const FEED_TIMEOUT: Duration = Duration::from_secs(5);
+/// The official launcher's version, sent in signed requests: the one whose replies lancet was
+/// written for. The server doesn't check it at the moment.
+// Commit 1d89098 still reads the current version from the official launcher's update feed, in case
+// the server ever asks for that.
+const LAUNCHER_VERSION: &str = "1.8.1";
 
 /// How long to wait before each further attempt at a request that failed.
 const RETRY_WAITS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
@@ -78,13 +77,6 @@ impl From<ureq::Error> for RequestError {
     }
 }
 
-/// Why the official launcher's update feed gave no version.
-#[derive(Debug)]
-pub enum FeedError {
-    Request(ureq::Error),
-    NoVersion,
-}
-
 #[derive(Deserialize)]
 pub struct GameConfig {
     pub game_latest_version: String,
@@ -131,35 +123,18 @@ pub struct Api<'a> {
     /// Also downloads files from the CDNs.
     pub client: ureq::Agent,
     pub server: &'static Server,
-    /// The official launcher's version, sent in signed requests as the official launcher does.
-    launcher_version: String,
     report: &'a dyn Report,
 }
 
 impl<'a> Api<'a> {
-    /// Gets ready for requests to `server`: reads the official launcher's current version from its
-    /// update feed. If the feed can't be read, requests carry `FALLBACK_LAUNCHER_VERSION`.
+    /// Gets ready for requests to `server`.
     ///
     /// Everything goes over HTTPS, as the API itself does. Only tests have a server without it.
     pub fn connect(server: &'static Server, report: &'a dyn Report) -> Self {
         report.event(Event::CheckingForUpdates);
-        let client = agent(server.api.starts_with("https://"));
-        let url = server.launcher_feed;
-        let version = read_feed(&client, url)
-            .map_err(FeedError::Request)
-            .and_then(|feed| feed_version(&feed).ok_or(FeedError::NoVersion));
-        match &version {
-            Ok(version) => report.event(Event::LauncherVersion { version, url }),
-            Err(error) => report.event(Event::NoLauncherVersion {
-                url,
-                fallback: FALLBACK_LAUNCHER_VERSION,
-                error,
-            }),
-        }
         Api {
-            client,
+            client: agent(server.api.starts_with("https://")),
             server,
-            launcher_version: version.unwrap_or_else(|_| FALLBACK_LAUNCHER_VERSION.into()),
             report,
         }
     }
@@ -218,7 +193,7 @@ impl<'a> Api<'a> {
             .build()
             .header(
                 "Authorization",
-                auth_header(self.server.tag, &self.launcher_version, unix_time()),
+                auth_header(self.server.tag, LAUNCHER_VERSION, unix_time()),
             )
             .call()?;
         let status = response.status();
@@ -342,31 +317,6 @@ fn unix_time() -> u64 {
         .as_secs()
 }
 
-/// The text of the update feed at `url`, if it arrives within [`FEED_TIMEOUT`].
-fn read_feed(client: &ureq::Agent, url: &str) -> Result<String, ureq::Error> {
-    let request = client
-        .get(url)
-        .config()
-        .timeout_global(Some(FEED_TIMEOUT))
-        .build();
-    request.call()?.body_mut().read_to_string()
-}
-
-/// The `version:` line of a `latest.yml` feed, if it looks like a version: it goes into the
-/// signed JSON header unescaped.
-fn feed_version(feed: &str) -> Option<String> {
-    let value = feed
-        .lines()
-        .find_map(|line| line.strip_prefix("version:"))?;
-    let value = value.trim().trim_matches(['"', '\'']);
-    let ok = !value.is_empty()
-        && value.len() <= 32
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
-    ok.then(|| value.to_string())
-}
-
 /// The signed `Authorization` header. All requests are GETs, so the signed body is empty.
 fn auth_header(tag: &str, version: &str, time: u64) -> String {
     let head = format!(r#"{{"game_tag":"{tag}","time":{time},"version":"{version}"}}"#);
@@ -468,48 +418,5 @@ mod tests {
             auth_header("Arknights_EN", "1.8.1", 1_800_000_000),
             r#"{"head":{"game_tag":"Arknights_EN","time":1800000000,"version":"1.8.1"},"sign":"3ab7ed77c77917ded089a8cec0143aad"}"#
         );
-    }
-
-    #[test]
-    fn launcher_feed_version() {
-        let feed = "version: 1.8.1\nfiles:\n  - url: x-1.8.1-setup.exe\n    version: 9\n";
-        assert_eq!(feed_version(feed).as_deref(), Some("1.8.1"));
-        assert_eq!(
-            feed_version("version: '2.0.0-beta'\n").as_deref(),
-            Some("2.0.0-beta")
-        );
-        for bad in ["", "files: []", "version:", "version: 1\"2", "version: a b"] {
-            assert_eq!(feed_version(bad), None, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn a_silent_feed_is_given_up_on() {
-        // Connections are accepted, but never answered.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/latest.yml", listener.local_addr().unwrap());
-        let started = std::time::Instant::now();
-        let err = read_feed(&test_client(), &url).unwrap_err();
-        assert!(matches!(err, ureq::Error::Timeout(_)), "{err:?}");
-        assert!(started.elapsed() < FEED_TIMEOUT * 2);
-    }
-
-    /// Reads each server's real feed. Runs only when `LANCET_LIVE_TESTS` is set.
-    #[test]
-    fn live_launcher_feed() {
-        if std::env::var_os("LANCET_LIVE_TESTS").is_none() {
-            return;
-        }
-        let client = agent(true);
-        for server in Server::ALL {
-            let feed = client
-                .get(server.launcher_feed)
-                .call()
-                .unwrap()
-                .body_mut()
-                .read_to_string()
-                .unwrap();
-            assert!(feed_version(&feed).is_some(), "{}: {feed}", server.name);
-        }
     }
 }

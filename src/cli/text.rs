@@ -13,9 +13,9 @@ use indicatif::BinaryBytes;
 use super::ServerSource;
 use super::file_lines::FileState;
 use crate::core::{
-    CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FeedError,
-    FileAction, FileError, FileList, FileListError, Install, MANIFEST_FILE, PathProblem,
-    ReplyProblem, RequestError, Server,
+    CommandlineError, Damage, DownloadError, DownloadSize, EntryProblem, Error, Event, FileAction,
+    FileError, FileList, FileListError, Install, MANIFEST_FILE, PathProblem, ReplyProblem,
+    RequestError, Server,
 };
 
 /// How many of the files that couldn't be downloaded an error names.
@@ -129,24 +129,6 @@ pub fn event(event: &Event) -> Message {
     let status = |line| Status(vec![line]);
     match event {
         Event::CheckingForUpdates => status(step("Checking", "for updates")),
-        Event::LauncherVersion { version, url } => Detail(line(
-            "Launcher",
-            format!("official version {version}, from {url}"),
-        )),
-        Event::NoLauncherVersion {
-            url,
-            fallback,
-            error,
-        } => {
-            let error = match error {
-                FeedError::Request(e) => with_sources(e),
-                FeedError::NoVersion => "no version found".into(),
-            };
-            Detail(line(
-                "Launcher",
-                format!("couldn't read {url}, so sending launcher version {fallback}: {error}"),
-            ))
-        }
         Event::RequestRetry {
             error,
             attempt,

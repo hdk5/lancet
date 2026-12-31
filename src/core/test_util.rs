@@ -23,11 +23,10 @@ pub fn test_game() -> GameConfig {
     }
 }
 
-/// A server like EN, but with its API at `url`, and without an update feed.
+/// A server like EN, but with its API at `url`.
 pub fn test_server(url: &str) -> &'static Server {
     Box::leak(Box::new(Server {
         api: String::from(url).leak(),
-        launcher_feed: "",
         ..*Server::EN
     }))
 }

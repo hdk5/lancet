@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::time::Duration;
 
-use crate::core::api::{FeedError, RequestError};
+use crate::core::api::RequestError;
 use crate::core::download::DownloadError;
 use crate::core::error::Error;
 use crate::core::plan::Damage;
@@ -14,17 +14,6 @@ use crate::core::server::Server;
 pub enum Event<'a> {
     /// The first requests are made, which can take a while.
     CheckingForUpdates,
-    /// The official launcher's version, sent in requests, was read from its feed at `url`.
-    LauncherVersion {
-        version: &'a str,
-        url: &'a str,
-    },
-    /// It couldn't be read, so requests carry `fallback`.
-    NoLauncherVersion {
-        url: &'a str,
-        fallback: &'a str,
-        error: &'a FeedError,
-    },
     /// A request failed and is tried again, as attempt number `attempt` of `attempts`.
     RequestRetry {
         error: &'a RequestError,

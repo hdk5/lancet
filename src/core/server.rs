@@ -8,8 +8,6 @@ pub struct Server {
     pub tag: &'static str,
     /// The address of the launcher API.
     pub api: &'static str,
-    /// The official launcher's update feed.
-    pub launcher_feed: &'static str,
 }
 
 impl Server {
@@ -17,21 +15,18 @@ impl Server {
         name: "EN",
         tag: "Arknights_EN",
         api: "https://api-launcher-en.yo-star.com",
-        launcher_feed: "https://launcher-pkg-ark-en.yo-star.com/install_pkg/game_launcher/Arknights_EN/latest.yml",
     };
 
     pub const JP: &'static Server = &Server {
         name: "JP",
         tag: "Arknights_JP",
         api: "https://api-launcher-jp.yo-star.com",
-        launcher_feed: "https://launcher-pkg-ark-jp.yo-star.com/install_pkg/game_launcher/Arknights_JP/latest.yml",
     };
 
     pub const KR: &'static Server = &Server {
         name: "KR",
         tag: "Arknights_KR",
         api: "https://api-launcher-kr.yo-star.com",
-        launcher_feed: "https://launcher-pkg-ark-kr.yo-star.com/install_pkg/game_launcher/Arknights_KR/latest.yml",
     };
 
     pub const ALL: [&'static Server; 3] = [Server::EN, Server::JP, Server::KR];
@@ -82,9 +77,7 @@ mod tests {
     fn addresses_are_https() {
         // The client only insists on HTTPS if these do.
         for server in Server::ALL {
-            for url in [server.api, server.launcher_feed] {
-                assert!(url.starts_with("https://"), "{url}");
-            }
+            assert!(server.api.starts_with("https://"), "{}", server.api);
         }
     }
 

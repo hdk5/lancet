@@ -25,7 +25,7 @@ mod server;
 #[cfg(test)]
 mod test_util;
 
-pub use api::{FeedError, ReplyProblem, RequestError};
+pub use api::{ReplyProblem, RequestError};
 pub use download::DownloadError;
 pub use error::{Error, FileAction, FileError, FileList};
 pub use game_path::PathProblem;
