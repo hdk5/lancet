@@ -33,8 +33,9 @@ const CHECKERS: usize = 4;
 /// After a pass over all files, how many more passes to make over the ones that failed.
 const EXTRA_ROUNDS: usize = 3;
 
-/// `<cdn>/<source>/<path>`, with the file name encoded like JavaScript's `encodeURIComponent`
-/// (file names contain spaces, `[`, `]` and `#`; folder names don't).
+/// `<cdn>/<source>/<path>`, with only the file name encoded, like JavaScript's
+/// `encodeURIComponent`, as the official launcher does. File names contain spaces, `[`, `]` and
+/// `#`; folder names only `[` and `]`, which work as they are.
 fn file_url(cdn: &str, source: &str, path: &str) -> String {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let mut url = format!("{}/{}", cdn.trim_end_matches('/'), source.trim_matches('/'));
