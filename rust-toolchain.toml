@@ -1,0 +1,5 @@
+# The exact Rust version, so that a commit is always built by the same compiler. rustup follows this
+# file on its own, and Dependabot proposes newer versions.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]

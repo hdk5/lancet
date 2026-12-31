@@ -216,7 +216,7 @@ Network errors are retried. If one still fails, run the same command again: fini
 
 ## Building
 
-With Rust 1.100 or later:
+With Rust 1.100 or later (rustup installs the right version by itself):
 
 ```
 cargo build --release

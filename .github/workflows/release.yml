@@ -12,8 +12,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
-# Actions are pinned to a commit; the job that writes the release uses only GitHub's own. The
-# builds don't use CI's caches: everything is compiled from what the tagged commit names.
+# Actions are pinned to a commit, and all of them are GitHub's own. rust-toolchain.toml says which
+# Rust to install. The builds don't use CI's caches: everything is compiled from what the tagged
+# commit names.
 
 jobs:
   check:
@@ -35,9 +36,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
       - name: Test
         run: cargo test --locked
       - name: Build
@@ -59,10 +59,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          targets: x86_64-unknown-linux-musl
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update && rustup target add x86_64-unknown-linux-musl
       - name: Test
         run: cargo test --locked --target x86_64-unknown-linux-musl
       - name: Build

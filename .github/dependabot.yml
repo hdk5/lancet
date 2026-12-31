@@ -1,5 +1,5 @@
 # Proposes updates to the actions the workflows use, including the ones pinned to a commit, and
-# to the Rust crates.
+# to the Rust crates and Rust itself.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -7,6 +7,10 @@ updates:
     schedule:
       interval: monthly
   - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+  - package-ecosystem: rust-toolchain
     directory: /
     schedule:
       interval: monthly
