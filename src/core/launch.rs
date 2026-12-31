@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use crate::core::error::{Error, Result};
 use crate::core::lock::InstallLock;
-use crate::core::plan::disk_path;
 use crate::core::report::{Event, Report};
 use crate::platform;
 
@@ -35,7 +34,7 @@ pub fn launch(
     report: &dyn Report,
 ) -> Result<Game> {
     let name = exe_name(exe);
-    let path = disk_path(dir, &name);
+    let path = platform::join_name(dir.to_path_buf(), &name);
     let argv = launch_argv(&path, params, commandline);
     report.event(Event::Starting(&argv));
     let (program, args) = argv.split_first().expect("at least the game's path");
@@ -177,7 +176,7 @@ pub fn check_commandline(commandline: &[OsString]) -> Result<(), CommandlineErro
 /// Whether the game runs from `dir`, by its executable `exe`. The official launcher kills it;
 /// lancet leaves that to the user.
 pub fn game_running(dir: &Path, exe: &str) -> bool {
-    platform::is_running(&disk_path(dir, &exe_name(exe)))
+    platform::is_running(&platform::join_name(dir.to_path_buf(), &exe_name(exe)))
 }
 
 #[cfg(test)]

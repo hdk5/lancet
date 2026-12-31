@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::core::error::{FileAction, FileError, file_error};
 use crate::core::files::{remove_file, replace, tmp_path};
+use crate::core::game_path::GamePath;
 use crate::core::plan::{GameFile, disk_path};
 use crate::core::report::{Event, Report};
 
@@ -27,8 +28,8 @@ pub fn replace_files(dir: &Path, files: &[&GameFile]) -> Result<(), FileError> {
 /// Reports each path as it's deleted, then how many files and bytes.
 pub fn delete_files(
     dir: &Path,
-    delete: &[&str],
-    known: &[&str],
+    delete: &[&GamePath],
+    known: &[&GamePath],
     report: &dyn Report,
 ) -> Result<(), FileError> {
     let (mut files, mut bytes) = (0, 0);
@@ -41,13 +42,13 @@ pub fn delete_files(
     for path in delete {
         let file = disk_path(dir, path);
         if let Some(size) = remove_file(&file)? {
-            deleted(path, &file, size);
+            deleted(path.as_str(), &file, size);
         }
     }
     for path in known {
         let tmp = tmp_path(&disk_path(dir, path));
         if let Some(size) = remove_file(&tmp)? {
-            deleted(&format!("{path}.tmp"), &tmp, size);
+            deleted(&format!("{}.tmp", path.as_str()), &tmp, size);
         }
     }
     if files > 0 {
@@ -92,9 +93,15 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(dir.join("c/x"), permissions).unwrap();
 
-        let delete = ["a/b/x", "c/x", "not/there"];
-        let known = ["c/new", "c/keep"];
-        delete_files(&dir, &delete, &known, &Recorder::default()).unwrap();
+        let [x, cx, not_there, new, keep] =
+            ["a/b/x", "c/x", "not/there", "c/new", "c/keep"].map(|path| path.parse().unwrap());
+        delete_files(
+            &dir,
+            &[&x, &cx, &not_there],
+            &[&new, &keep],
+            &Recorder::default(),
+        )
+        .unwrap();
         assert!(!dir.join("a").exists(), "emptied folders deleted");
         assert!(!dir.join("c/x").exists(), "read-only file deleted");
         assert!(!dir.join("c/new.tmp").exists());
@@ -108,7 +115,7 @@ mod tests {
     fn replacing_a_read_only_file() {
         let dir = test_target("replace").parent().unwrap().to_path_buf();
         let file = GameFile {
-            path: "x.dll".into(),
+            path: "x.dll".parse().unwrap(),
             hash: 0,
             size: 3,
         };

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::api::FileEntry;
 use crate::core::files::tmp_path;
+use crate::core::game_path::{GamePath, PathProblem};
 use crate::core::metadata;
 use crate::platform::join_name;
 
@@ -31,23 +32,6 @@ pub enum EntryProblem {
     Conflict { first: String },
 }
 
-/// What's wrong with a path in a file list.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PathProblem {
-    /// It has no segments.
-    Empty,
-    /// It has a `.` or `..` segment.
-    DotSegment,
-    /// It has a character Windows doesn't allow in names.
-    ForbiddenCharacter,
-    /// It has a segment longer than the 255 characters NTFS allows.
-    LongSegment,
-    /// It has a segment that ends in a dot or a space, which Windows drops.
-    TrailingDotOrSpace,
-    /// It has a name Windows reads as a device.
-    DeviceName,
-}
-
 /// What's wrong with an install, as far as can be told without hashing its files.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Damage {
@@ -62,9 +46,7 @@ pub enum Damage {
 /// A file of the game.
 #[derive(Clone, Debug)]
 pub struct GameFile {
-    /// Relative to the install folder, with `/` between segments on every system, as in the file
-    /// list and in URLs. [`disk_path`] gives the path on disk.
-    pub path: String,
+    pub path: GamePath,
     /// The expected CRC-64/XZ.
     pub hash: u64,
     pub size: u64,
@@ -73,13 +55,13 @@ pub struct GameFile {
 /// Where the game's file or folder `path` is on disk, in the install folder `dir`, or where it
 /// would be created. The game ignores case in names, as Windows and Wine do, so whatever is there
 /// under a name that differs only in case is used, rather than having both.
-pub fn disk_path(dir: &Path, path: &str) -> PathBuf {
-    path.split('/').fold(dir.to_path_buf(), join_name)
+pub fn disk_path(dir: &Path, path: &GamePath) -> PathBuf {
+    path.as_str().split('/').fold(dir.to_path_buf(), join_name)
 }
 
 /// What two paths of the same file have in common, since the game ignores case in names.
-fn file_key(path: &str) -> String {
-    path.to_lowercase()
+fn file_key(path: &GamePath) -> String {
+    path.as_str().to_lowercase()
 }
 
 /// Converts manifest entries to files, checking every path. Paths start
@@ -94,7 +76,7 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError>
             path: e.path.clone(),
             problem,
         };
-        let path = normalize_path(&e.path).map_err(|p| bad(EntryProblem::Path(p)))?;
+        let path = e.path.parse().map_err(|p| bad(EntryProblem::Path(p)))?;
         let hash = e.hash.parse().map_err(|e| bad(EntryProblem::Hash(e)))?;
         let size = e.size.parse().map_err(|e| bad(EntryProblem::Size(e)))?;
         match seen.entry(file_key(&path)) {
@@ -102,7 +84,7 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError>
                 let first = &files[*same.get()];
                 if (first.hash, first.size) != (hash, size) {
                     return Err(bad(EntryProblem::Conflict {
-                        first: first.path.clone(),
+                        first: first.path.as_str().into(),
                     }));
                 }
             }
@@ -115,62 +97,12 @@ pub fn game_files(entries: &[FileEntry]) -> Result<Vec<GameFile>, FileListError>
     Ok(files)
 }
 
-/// The path relative to the install folder: the non-empty segments, with one `/` between them.
-/// Rejects paths that could point outside the install folder or that Windows would read as
-/// something else.
-fn normalize_path(raw: &str) -> Result<String, PathProblem> {
-    let segments: Vec<&str> = raw.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
-        return Err(PathProblem::Empty);
-    }
-    if let Some(problem) = segments.iter().find_map(|s| bad_segment(s)) {
-        return Err(problem);
-    }
-    Ok(segments.join("/"))
-}
-
-/// What's wrong with a path segment, if anything.
-fn bad_segment(segment: &str) -> Option<PathProblem> {
-    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-    // What Windows doesn't allow in a name, besides `/`, which separates segments.
-    const FORBIDDEN: [char; 8] = ['\\', ':', '<', '>', '"', '|', '?', '*'];
-    if segment == "." || segment == ".." {
-        return Some(PathProblem::DotSegment);
-    }
-    if segment.contains(FORBIDDEN) || segment.chars().any(char::is_control) {
-        return Some(PathProblem::ForbiddenCharacter);
-    }
-    // NTFS counts a name's length in UTF-16 code units.
-    if segment.encode_utf16().count() > 255 {
-        return Some(PathProblem::LongSegment);
-    }
-    if segment.ends_with(['.', ' ']) {
-        return Some(PathProblem::TrailingDotOrSpace);
-    }
-    // Windows reads `NUL`, `nul.txt` or `COM1 .log` as a device.
-    let stem = segment
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ');
-    let stem = stem.to_ascii_uppercase();
-    let numbered = |prefix: &str| {
-        stem.strip_prefix(prefix)
-            .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
-    };
-    if RESERVED.contains(&stem.as_str()) || numbered("COM") || numbered("LPT") {
-        return Some(PathProblem::DeviceName);
-    }
-    None
-}
-
 /// What an install or update does.
 pub struct Plan<'a> {
     pub download: Vec<&'a GameFile>,
-    /// Paths as in [`GameFile`].
-    pub delete: Vec<&'a str>,
+    pub delete: Vec<&'a GamePath>,
     /// Every path in the old and new file lists, whose leftover `.tmp` files are deleted.
-    pub known: Vec<&'a str>,
+    pub known: Vec<&'a GamePath>,
 }
 
 /// Compares the new file list with the old one: download files that are new,
@@ -188,11 +120,11 @@ pub fn plan<'a>(files: &'a [GameFile], old: &'a [GameFile], dir: &Path) -> Plan<
         }
     }
     // The files of the new list were taken out above.
-    let mut delete: Vec<&str> = old.into_values().map(|f| f.path.as_str()).collect();
+    let mut delete: Vec<&GamePath> = old.into_values().map(|f| &f.path).collect();
     delete.sort();
     let known = files
         .iter()
-        .map(|f| f.path.as_str())
+        .map(|f| &f.path)
         .chain(delete.iter().copied())
         .collect();
     Plan {
@@ -267,7 +199,7 @@ mod tests {
     fn download_size_counts_partial_files() {
         let dir = test_target("size").parent().unwrap().to_path_buf();
         let file = |path: &str, size| GameFile {
-            path: path.into(),
+            path: path.parse().unwrap(),
             hash: 0,
             size,
         };
@@ -285,12 +217,12 @@ mod tests {
     fn update_plan() {
         let dir = test_target("plan").parent().unwrap().to_path_buf();
         let file = |path: &str, hash: u64, size: u64| GameFile {
-            path: path.into(),
+            path: path.parse().unwrap(),
             hash,
             size,
         };
         let entry = |path: &str, hash: u64| GameFile {
-            path: path.into(),
+            path: path.parse().unwrap(),
             hash,
             size: 0,
         };
@@ -317,21 +249,20 @@ mod tests {
         let download: Vec<&str> = plan.download.iter().map(|f| f.path.as_str()).collect();
         // "Case" is "case": neither downloaded again nor deleted.
         assert_eq!(download, ["wrong_size", "missing", "changed", "new"]);
-        assert_eq!(plan.delete, ["gone/a.dll"]);
+        assert_eq!(plan.delete, [&"gone/a.dll".parse().unwrap()]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn paths_on_disk() {
         // Compared as text: as paths, Windows takes `/` and `\` for the same.
-        let text = |path: PathBuf| path.into_os_string().into_string().unwrap();
+        let text = |path: &str| {
+            let path = disk_path(Path::new("game"), &path.parse().unwrap());
+            path.into_os_string().into_string().unwrap()
+        };
         let sep = std::path::MAIN_SEPARATOR;
-        let dir = Path::new("game");
-        assert_eq!(
-            text(disk_path(dir, "a/b c/x.dll")),
-            format!("game{sep}a{sep}b c{sep}x.dll")
-        );
-        assert_eq!(text(disk_path(dir, "x.dll")), format!("game{sep}x.dll"));
+        assert_eq!(text("a/b c/x.dll"), format!("game{sep}a{sep}b c{sep}x.dll"));
+        assert_eq!(text("x.dll"), format!("game{sep}x.dll"));
     }
 
     #[test]
@@ -348,11 +279,8 @@ mod tests {
             entry("/A/X.dll", "1"),
             entry("/b", "1"),
         ];
-        let paths: Vec<String> = game_files(&entries)
-            .unwrap()
-            .into_iter()
-            .map(|f| f.path)
-            .collect();
+        let files = game_files(&entries).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["a/x.dll", "b"]);
         // A different hash: the list is invalid.
         let err = game_files(&[entry("//a/x.dll", "1"), entry("/A/x.dll", "2")]).unwrap_err();
@@ -361,56 +289,5 @@ mod tests {
             matches!(&err.problem, EntryProblem::Conflict { first } if *first == "a/x.dll"),
             "{err:?}"
         );
-    }
-
-    #[test]
-    fn unsafe_paths_rejected() {
-        assert_eq!(normalize_path("//a//b.dll").unwrap(), "a/b.dll");
-        for ok in [
-            "/console",
-            "/a/icon.d",
-            "/COM0",
-            "/COM10",
-            "/.hidden",
-            "/a b/c",
-            "/[x] #1 (copy).png",
-        ] {
-            assert!(normalize_path(ok).is_ok(), "{ok:?}");
-        }
-        // Up to 255 UTF-16 code units per segment, as NTFS counts them.
-        let longest = format!("/a/{}", "é".repeat(255));
-        assert!(normalize_path(&longest).is_ok());
-        assert_eq!(
-            normalize_path(&format!("{longest}x")),
-            Err(PathProblem::LongSegment)
-        );
-        use PathProblem::*;
-        for (bad, problem) in [
-            ("", Empty),
-            ("/", Empty),
-            ("//", Empty),
-            ("/a/../b", DotSegment),
-            ("/./a", DotSegment),
-            ("C:/x", ForbiddenCharacter),
-            ("/a\\..\\b", ForbiddenCharacter),
-            ("//server\\share", ForbiddenCharacter),
-            ("/a<b", ForbiddenCharacter),
-            ("/a>b", ForbiddenCharacter),
-            ("/a\"b", ForbiddenCharacter),
-            ("/a|b", ForbiddenCharacter),
-            ("/a?b", ForbiddenCharacter),
-            ("/a*b", ForbiddenCharacter),
-            ("/a\tb", ForbiddenCharacter),
-            ("/a/b.", TrailingDotOrSpace),
-            ("/a/b ", TrailingDotOrSpace),
-            ("/a./b", TrailingDotOrSpace),
-            ("/CON", DeviceName),
-            ("/a/nul.txt", DeviceName),
-            ("/Com1", DeviceName),
-            ("/lpt9.log", DeviceName),
-            ("/aux .txt", DeviceName),
-        ] {
-            assert_eq!(normalize_path(bad), Err(problem), "{bad:?}");
-        }
     }
 }

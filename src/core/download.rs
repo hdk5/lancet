@@ -109,8 +109,8 @@ pub fn download_all(
     // Before the threads start, so that of two folders whose names differ only in case, the second
     // one always finds the first.
     for file in files {
-        if let Some((folder, _)) = file.path.rsplit_once('/') {
-            let folder = disk_path(dir, folder);
+        if let Some(folder) = file.path.folder() {
+            let folder = disk_path(dir, &folder);
             fs::create_dir_all(&folder).map_err(file_error(FileAction::Create, &folder))?;
         }
     }
@@ -207,7 +207,7 @@ impl<'a> Downloader<'a> {
             return Ok(());
         }
         let failed = failed.into_iter().map(|(file, error)| FailedDownload {
-            path: file.path.clone(),
+            path: file.path.as_str().into(),
             error,
         });
         Err(Error::Downloads(failed.collect()))
@@ -301,8 +301,9 @@ impl<'a> Downloader<'a> {
         let tmp = tmp_path(&target);
         let at = |bytes| file_step(self.report, file, FileStep::At(bytes));
         if already_in_place(&target, file, at) {
-            self.report
-                .event(Event::AlreadyInPlace { path: &file.path });
+            self.report.event(Event::AlreadyInPlace {
+                path: file.path.as_str(),
+            });
             // A leftover .tmp would replace the good file at the end.
             remove_file(&tmp)?;
         } else if has_size(&tmp, file.size) {
@@ -337,9 +338,9 @@ impl<'a> Downloader<'a> {
             } else {
                 &self.cdn.primary_cdn
             };
-            let url = file_url(host, self.source, &file.path);
+            let url = file_url(host, self.source, file.path.as_str());
             self.report.event(Event::Downloading {
-                path: &file.path,
+                path: file.path.as_str(),
                 url: &url,
             });
             match self.attempt(&url, &target, file) {
@@ -359,7 +360,7 @@ impl<'a> Downloader<'a> {
                 Err(e) if self.stopped() => return Err(e),
                 Err(e) => {
                     self.report.event(Event::DownloadFailed {
-                        path: &file.path,
+                        path: file.path.as_str(),
                         attempt: attempt + 1,
                         error: &e,
                     });
@@ -399,7 +400,7 @@ impl<'a> Downloader<'a> {
         let response = match get(partial.size) {
             Err(ureq::Error::StatusCode(416)) if partial.size > 0 => {
                 self.report.event(Event::CantResume {
-                    path: &partial.file.path,
+                    path: partial.file.path.as_str(),
                 });
                 partial.delete()?;
                 get(0)
@@ -484,7 +485,9 @@ impl<'a> Partial<'a> {
         };
         let size = fs::metadata(&partial.tmp).map_or(0, |m| m.len());
         if size > file.size {
-            report.event(Event::PartialTooBig { path: &file.path });
+            report.event(Event::PartialTooBig {
+                path: file.path.as_str(),
+            });
             // No more than the file's size counted as downloaded.
             partial.size = file.size;
             partial.delete()?;
@@ -571,7 +574,7 @@ impl<'a> Partial<'a> {
 
 fn file_step(report: &dyn Report, file: &GameFile, step: FileStep) {
     report.progress(Progress::File {
-        path: &file.path,
+        path: file.path.as_str(),
         size: file.size,
         step,
     });
@@ -638,7 +641,7 @@ mod tests {
         // Nothing listens on port 1: a download attempt would fail.
         let nowhere = release_from("http://127.0.0.1:1");
         let file = GameFile {
-            path: "x.dll".into(),
+            path: "x.dll".parse().unwrap(),
             hash: crc(b"abc"),
             size: 3,
         };
@@ -668,7 +671,7 @@ mod tests {
             GameFile {
                 hash: crc(path.as_bytes()),
                 size: path.len() as u64,
-                path,
+                path: path.parse().unwrap(),
             }
         };
         (0..count).map(file).collect()
@@ -691,10 +694,10 @@ mod tests {
         let good = named_files("good", 2 * CHECKERS);
         let damaged = named_files("damaged", 2);
         for file in &good {
-            fs::write(dir.join(&file.path), &file.path).unwrap();
+            fs::write(disk_path(&dir, &file.path), file.path.as_str()).unwrap();
         }
         for file in &damaged {
-            fs::write(dir.join(&file.path), "DAMAGED!").unwrap();
+            fs::write(disk_path(&dir, &file.path), "DAMAGED!").unwrap();
         }
         // The missing files come first, and are more than can be downloaded at once.
         let files: Vec<&GameFile> = missing.iter().chain(&damaged).chain(&good).collect();
@@ -712,8 +715,8 @@ mod tests {
         assert_eq!(report.left(), 0);
         replace_files(&dir, &files).unwrap();
         for file in files {
-            let content = fs::read_to_string(dir.join(&file.path)).unwrap();
-            assert_eq!(content, file.path);
+            let content = fs::read_to_string(disk_path(&dir, &file.path)).unwrap();
+            assert_eq!(content, file.path.as_str());
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -809,7 +812,7 @@ mod tests {
     fn download_checks_size_and_checksum() {
         let target = test_target("check");
         let good = GameFile {
-            path: "f".into(),
+            path: "f".parse().unwrap(),
             hash: crc(b"abc"),
             size: 3,
         };
@@ -835,7 +838,7 @@ mod tests {
             &url,
             &target,
             &GameFile {
-                path: "f".into(),
+                path: "f".parse().unwrap(),
                 hash: 1,
                 size: 4,
             },
@@ -867,7 +870,7 @@ mod tests {
         let dir = test_target("held-tmp").parent().unwrap().to_path_buf();
         // The test server sends each file's name as its content.
         let files = ["in-place", "partial", "too-big", "empty"].map(|name| GameFile {
-            path: name.into(),
+            path: name.parse().unwrap(),
             hash: crc(name.as_bytes()),
             size: name.len() as u64,
         });
@@ -896,8 +899,8 @@ mod tests {
         assert_eq!(downloaded, 3);
         replace_files(&dir, &files).unwrap();
         for file in files {
-            let content = fs::read_to_string(dir.join(&file.path)).unwrap();
-            assert_eq!(content, file.path);
+            let content = fs::read_to_string(disk_path(&dir, &file.path)).unwrap();
+            assert_eq!(content, file.path.as_str());
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -915,7 +918,7 @@ mod tests {
             &url,
             &target,
             &GameFile {
-                path: "f".into(),
+                path: "f".parse().unwrap(),
                 hash: crc(b"abc"),
                 size: 3,
             },
@@ -935,7 +938,7 @@ mod tests {
             &url,
             &target,
             &GameFile {
-                path: "f".into(),
+                path: "f".parse().unwrap(),
                 hash: crc(b"abc"),
                 size: 3,
             },
@@ -949,7 +952,7 @@ mod tests {
     fn download_restarts_after_a_bigger_tmp_or_416() {
         let target = test_target("tmp-rules");
         let file = GameFile {
-            path: "f".into(),
+            path: "f".parse().unwrap(),
             hash: crc(b"abc"),
             size: 3,
         };
@@ -978,7 +981,7 @@ mod tests {
     fn download_refuses_other_bytes_than_asked_for() {
         let target = test_target("content-range");
         let file = GameFile {
-            path: "f".into(),
+            path: "f".parse().unwrap(),
             hash: crc(b"abc"),
             size: 3,
         };
@@ -1001,7 +1004,7 @@ mod tests {
     fn download_keeps_what_came_before_the_connection_broke() {
         let target = test_target("broken");
         let file = GameFile {
-            path: "f".into(),
+            path: "f".parse().unwrap(),
             hash: crc(b"abcdef"),
             size: 6,
         };
@@ -1035,7 +1038,7 @@ mod tests {
     fn an_empty_file_needs_no_request() {
         let target = test_target("empty");
         let file = GameFile {
-            path: "f".into(),
+            path: "f".parse().unwrap(),
             hash: crc(b""),
             size: 0,
         };
@@ -1051,20 +1054,21 @@ mod tests {
     #[test]
     fn disk_errors_stop_everything() {
         let dir = test_target("disk-error").parent().unwrap().to_path_buf();
-        // No system allows a zero character in a name, so the files can't be written. Retrying
-        // wouldn't help, so there's no retry (that would take a minute). The files are empty, so
-        // nothing is requested either. The other files are being checked meanwhile.
+        // The names are as long as a system allows, so with `.tmp` they're too long, and the files
+        // can't be written. Retrying wouldn't help, so there's no retry (that would take a minute).
+        // The files are empty, so nothing is requested either. The other files are being checked
+        // meanwhile.
         let nowhere = release_from("http://127.0.0.1:1");
         let files: Vec<GameFile> = (0..3)
             .map(|i| GameFile {
-                path: format!("{i}\0"),
+                path: format!("{i}{}", "x".repeat(254)).parse().unwrap(),
                 hash: 0,
                 size: 0,
             })
             .collect();
         let good = named_files("good", 100);
         for file in &good {
-            fs::write(dir.join(&file.path), &file.path).unwrap();
+            fs::write(disk_path(&dir, &file.path), file.path.as_str()).unwrap();
         }
         let all: Vec<&GameFile> = good.iter().chain(&files).collect();
         let started = std::time::Instant::now();
@@ -1080,7 +1084,7 @@ mod tests {
         let dir = test_target("plain-http").parent().unwrap().to_path_buf();
         let client = ureq::Agent::config_builder().https_only(true).build();
         let file = GameFile {
-            path: "x".into(),
+            path: "x".parse().unwrap(),
             hash: 0,
             size: 1,
         };
@@ -1105,7 +1109,7 @@ mod tests {
             .map(|i| {
                 let name = format!("file{i}.bin");
                 GameFile {
-                    path: format!("sub/{name}"),
+                    path: format!("sub/{name}").parse().unwrap(),
                     hash: crc(name.as_bytes()),
                     size: name.len() as u64,
                 }
@@ -1114,8 +1118,8 @@ mod tests {
         let all: Vec<&GameFile> = files.iter().collect();
         // One is in place already, and one partly downloaded.
         fs::create_dir(dir.join("sub")).unwrap();
-        fs::write(dir.join(&files[0].path), "file0.bin").unwrap();
-        fs::write(tmp_path(&dir.join(&files[1].path)), "file").unwrap();
+        fs::write(disk_path(&dir, &files[0].path), "file0.bin").unwrap();
+        fs::write(tmp_path(&disk_path(&dir, &files[1].path)), "file").unwrap();
         let report = Recorder::default();
         let downloaded = download_all(&test_client(), &release, &all, &dir, &report).unwrap();
         assert_eq!(downloaded, 24);
@@ -1125,8 +1129,8 @@ mod tests {
         replace_files(&dir, &all).unwrap();
         for f in &files {
             assert_eq!(
-                fs::read(dir.join(&f.path)).unwrap(),
-                f.path.trim_start_matches("sub/").as_bytes()
+                fs::read(disk_path(&dir, &f.path)).unwrap(),
+                f.path.as_str().trim_start_matches("sub/").as_bytes()
             );
         }
         fs::remove_dir_all(&dir).unwrap();
@@ -1158,7 +1162,7 @@ mod tests {
                 .unwrap()
                 .to_path_buf();
             download_all(&api.client, &release, &[file], &dir, &report).unwrap();
-            assert_eq!(report.left(), 0, "{} {}", server.name, file.path);
+            assert_eq!(report.left(), 0, "{} {:?}", server.name, file.path);
             assert_eq!(report.received(), file.size);
             fs::remove_dir_all(&dir).unwrap();
         }

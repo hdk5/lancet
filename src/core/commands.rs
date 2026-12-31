@@ -564,7 +564,7 @@ mod tests {
 
         let latest = game_files(&[entry("/kept")]).unwrap();
         let old = old_list(&api, &test_game(), &latest, &dir, &report).unwrap();
-        assert_eq!(plan(&latest, &old, &dir).delete, ["gone"]);
+        assert_eq!(plan(&latest, &old, &dir).delete, [&"gone".parse().unwrap()]);
         assert_eq!(requests.join().unwrap().len(), 1, "the server comes first");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -748,7 +748,11 @@ mod tests {
                 "new/b"
             ]
         );
-        let changed = fs::read(crate::core::plan::disk_path(&dir, "data/changed")).unwrap();
+        let changed = fs::read(crate::core::plan::disk_path(
+            &dir,
+            &"data/changed".parse().unwrap(),
+        ))
+        .unwrap();
         assert_eq!(changed, b"changed");
         assert_eq!(crate::core::plan::damaged(&dir), None);
         fs::remove_dir_all(&dir).unwrap();
@@ -805,7 +809,10 @@ mod tests {
         let likely = |old: &[GameFile]| {
             let plan = plan(&files, old, &dir);
             let likely = likely_downloads(&plan, old, &dir);
-            likely.iter().map(|f| f.path.clone()).collect::<Vec<_>>()
+            likely
+                .iter()
+                .map(|f| f.path.as_str().to_string())
+                .collect::<Vec<_>>()
         };
 
         // No old list: every file is planned, but a.bin likely stays.
