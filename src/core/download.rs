@@ -283,9 +283,9 @@ impl<'a> Downloader<'a> {
             // A leftover .tmp would replace the good file at the end.
             remove_file(&tmp)?;
         } else if has_size(&tmp, file.size) {
-            let digest =
-                with_retries(|| hash_file(&tmp, at)).map_err(file_error(FileAction::Read, &tmp))?;
-            if digest.sum64() != file.hash {
+            let checksum = with_retries(|| Checksum::read(&tmp, at))
+                .map_err(file_error(FileAction::Read, &tmp))?;
+            if !checksum.matches(file) {
                 remove_file(&tmp)?;
                 return Ok(false);
             }
@@ -352,7 +352,7 @@ impl<'a> Downloader<'a> {
     /// (`commit::replace_files`).
     fn attempt(&self, url: &str, target: &Path, file: &GameFile) -> Result<(), DownloadError> {
         let mut partial = Partial::open(target, file, self.report)?;
-        if partial.size < file.size {
+        if partial.so_far.size < file.size {
             let response = self.request(url, &mut partial)?;
             self.receive(url, response, &mut partial)?;
         }
@@ -373,8 +373,8 @@ impl<'a> Downloader<'a> {
                 _ => request.header(RANGE, format!("bytes={from}-")).call(),
             }
         };
-        let response = match get(partial.size) {
-            Err(ureq::Error::StatusCode(416)) if partial.size > 0 => {
+        let response = match get(partial.so_far.size) {
+            Err(ureq::Error::StatusCode(416)) if partial.so_far.size > 0 => {
                 self.report.event(Event::CantResume {
                     path: partial.file.path.as_str(),
                 });
@@ -396,7 +396,7 @@ impl<'a> Downloader<'a> {
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if !range.starts_with(&format!("bytes {}-", partial.size)) {
+        if !range.starts_with(&format!("bytes {}-", partial.so_far.size)) {
             partial.delete()?;
             return Err(DownloadError::ContentRange {
                 url: url.into(),
@@ -442,9 +442,7 @@ impl<'a> Downloader<'a> {
 struct Partial<'a> {
     file: &'a GameFile,
     tmp: PathBuf,
-    size: u64,
-    /// The checksum of these `size` bytes.
-    digest: crc64fast::Digest,
+    so_far: Checksum,
     report: &'a dyn Report,
 }
 
@@ -455,8 +453,7 @@ impl<'a> Partial<'a> {
         let mut partial = Partial {
             file,
             tmp: tmp_path(target),
-            size: 0,
-            digest: crc64fast::Digest::new(),
+            so_far: Checksum::default(),
             report,
         };
         let size = fs::metadata(&partial.tmp).map_or(0, |m| m.len());
@@ -464,14 +461,15 @@ impl<'a> Partial<'a> {
             report.event(Event::PartialTooBig {
                 path: file.path.as_str(),
             });
+            remove_file(&partial.tmp)?;
             // No more than the file's size counted as downloaded.
-            partial.size = file.size;
-            partial.delete()?;
+            report.progress(Progress::MoreToDownload(file.size));
+            partial.at(0);
         } else if size > 0 {
             // The checksum covers the whole file, so start with the bytes already downloaded.
-            partial.digest = with_retries(|| hash_file(&partial.tmp, |bytes| partial.at(bytes)))
-                .map_err(file_error(FileAction::Read, &partial.tmp))?;
-            partial.size = size;
+            partial.so_far =
+                with_retries(|| Checksum::read(&partial.tmp, |bytes| partial.at(bytes)))
+                    .map_err(file_error(FileAction::Read, &partial.tmp))?;
         }
         // Nothing gets downloaded for an empty file.
         if file.size == 0 {
@@ -487,9 +485,9 @@ impl<'a> Partial<'a> {
 
     /// Forgets the bytes so far. [`Partial::writer`] then overwrites them.
     fn start_over(&mut self) {
-        self.report.progress(Progress::MoreToDownload(self.size));
-        self.size = 0;
-        self.digest = crc64fast::Digest::new();
+        self.report
+            .progress(Progress::MoreToDownload(self.so_far.size));
+        self.so_far = Checksum::default();
         self.at(0);
     }
 
@@ -502,7 +500,7 @@ impl<'a> Partial<'a> {
 
     /// The `.tmp`, to add bytes after those so far.
     fn writer(&self) -> Result<File, FileError> {
-        let resume = self.size > 0;
+        let resume = self.so_far.size > 0;
         let mut options = OpenOptions::new();
         options
             .create(true)
@@ -516,16 +514,15 @@ impl<'a> Partial<'a> {
     fn write(&mut self, out: &mut File, bytes: &[u8]) -> Result<(), FileError> {
         out.write_all(bytes)
             .map_err(file_error(FileAction::Write, &self.tmp))?;
-        self.digest.write(bytes);
-        self.size += bytes.len() as u64;
-        self.at(self.size);
+        self.so_far.add(bytes);
+        self.at(self.so_far.size);
         Ok(())
     }
 
     /// Checks the size and checksum. A `.tmp` that's too short stays, to be resumed; one that's
     /// wrong is deleted.
     fn finish(mut self, url: &str) -> Result<(), DownloadError> {
-        let (size, crc) = (self.size, self.digest.sum64());
+        let (size, crc) = (self.so_far.size, self.so_far.digest.sum64());
         if size != self.file.size {
             if size > self.file.size {
                 self.delete()?;
@@ -561,27 +558,45 @@ fn file_step(report: &dyn Report, file: &GameFile, step: FileStep) {
 /// Calls `at` with the bytes read so far.
 fn already_in_place(target: &Path, file: &GameFile, at: impl Fn(u64)) -> bool {
     has_size(target, file.size)
-        && hash_file(target, at).is_ok_and(|digest| digest.sum64() == file.hash)
+        && Checksum::read(target, at).is_ok_and(|checksum| checksum.matches(file))
 }
 
 fn has_size(path: &Path, size: u64) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
 }
 
-/// The checksum of the file at `path`. Calls `at` with the bytes read so far.
-fn hash_file(path: &Path, at: impl Fn(u64)) -> io::Result<crc64fast::Digest> {
-    let mut digest = crc64fast::Digest::new();
-    let mut file = File::open(path)?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut read = 0;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            return Ok(digest);
+/// The size and CRC-64/XZ of a file, or of its first part.
+#[derive(Default)]
+struct Checksum {
+    size: u64,
+    digest: crc64fast::Digest,
+}
+
+impl Checksum {
+    /// Reads the file at `path`. Calls `at` with the bytes read so far.
+    fn read(path: &Path, at: impl Fn(u64)) -> io::Result<Self> {
+        let mut checksum = Checksum::default();
+        let mut file = File::open(path)?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                return Ok(checksum);
+            }
+            checksum.add(&buf[..n]);
+            at(checksum.size);
         }
-        digest.write(&buf[..n]);
-        read += n as u64;
-        at(read);
+    }
+
+    /// Adds the `bytes` that follow.
+    fn add(&mut self, bytes: &[u8]) {
+        self.digest.write(bytes);
+        self.size += bytes.len() as u64;
+    }
+
+    /// Whether these are the size and checksum of the whole `file`.
+    fn matches(&self, file: &GameFile) -> bool {
+        self.size == file.size && self.digest.sum64() == file.hash
     }
 }
 
