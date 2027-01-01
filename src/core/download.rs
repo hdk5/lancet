@@ -577,7 +577,9 @@ impl Checksum {
     fn read(path: &Path, at: impl Fn(u64)) -> io::Result<Self> {
         let mut checksum = Checksum::default();
         let mut file = File::open(path)?;
-        let mut buf = vec![0u8; 1024 * 1024];
+        // On the stack, so that each thread reads all its files into the same memory. Getting new
+        // memory for every file is slower.
+        let mut buf = [0u8; 256 * 1024];
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
