@@ -30,9 +30,6 @@ const PARALLEL: usize = 10;
 /// Files checked at the same time, besides the downloads.
 const CHECKERS: usize = 4;
 
-/// After a pass over all files, how many more passes to make over the ones that failed.
-const EXTRA_ROUNDS: usize = 3;
-
 /// `<cdn>/<source>/<path>`, with only the file name encoded, like JavaScript's
 /// `encodeURIComponent`, as the official launcher does. File names contain spaces, `[`, `]` and
 /// `#`; folder names only `[` and `]`, which work as they are.
@@ -127,7 +124,7 @@ pub fn download_all(
         to_check: size(&check),
         to_download: download_size(dir, &download),
     });
-    let result = downloader.rounds(&check, &download);
+    let result = downloader.parallel(&check, &download);
     report.progress(Progress::Finished);
     result?;
     let bytes = downloader.received.into_inner();
@@ -188,42 +185,13 @@ impl<'a> Downloader<'a> {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Checks the files in `check`, and downloads those in `download` and those that turn out to be
-    /// damaged. Then retries the ones that failed for up to `EXTRA_ROUNDS` more passes.
-    fn rounds(&self, check: &[&GameFile], download: &[&GameFile]) -> Result<()> {
-        let mut failed = self.parallel(check, download)?;
-        for round in 1..=EXTRA_ROUNDS {
-            if failed.is_empty() {
-                break;
-            }
-            self.report.event(Event::RetryingDownloads {
-                files: failed.len(),
-                round,
-                rounds: EXTRA_ROUNDS,
-            });
-            let pending: Vec<&GameFile> = failed.into_iter().map(|(f, _)| f).collect();
-            failed = self.parallel(&[], &pending)?;
-        }
-        if failed.is_empty() {
-            return Ok(());
-        }
-        let failed = failed.into_iter().map(|(file, error)| FailedDownload {
-            path: file.path.as_str().into(),
-            error,
-        });
-        Err(Error::Downloads(failed.collect()))
-    }
-
     /// Downloads the files in `download` on `PARALLEL` threads, while `CHECKERS` others check those
     /// in `check`, so that neither holds up the other. A file that fails its check is downloaded
-    /// too. Returns the files that failed to download, with their errors.
+    /// too. One that can't be downloaded doesn't stop the others: the error at the end lists all that
+    /// failed.
     /// An error that retrying doesn't help with stops all of them at once and is returned instead:
     /// a disk error, or an address that isn't HTTPS, from the API or a redirect.
-    fn parallel<'f>(
-        &self,
-        check: &[&'f GameFile],
-        download: &[&'f GameFile],
-    ) -> Result<Vec<(&'f GameFile, DownloadError)>> {
+    fn parallel(&self, check: &[&GameFile], download: &[&GameFile]) -> Result<()> {
         let checkers = CHECKERS.min(check.len());
         let downloaders = PARALLEL.min(check.len() + download.len());
         let next = &AtomicUsize::new(0);
@@ -276,16 +244,23 @@ impl<'a> Downloader<'a> {
                             }) => {
                                 stop(Error::Request(e.into()));
                             }
-                            Err(e) => failed.lock().unwrap().push((file, e)),
+                            Err(error) => failed.lock().unwrap().push(FailedDownload {
+                                path: file.path.as_str().into(),
+                                error,
+                            }),
                         }
                     }
                 });
             }
         });
-        match fatal.into_inner().unwrap() {
-            Some(e) => Err(e),
-            None => Ok(failed.into_inner().unwrap()),
+        if let Some(e) = fatal.into_inner().unwrap() {
+            return Err(e);
         }
+        let failed = failed.into_inner().unwrap();
+        if failed.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Downloads(failed))
     }
 
     /// Whether the file, or its `.tmp`, has the right size, so that only its checksum can tell

@@ -209,13 +209,6 @@ pub fn event(event: &Event) -> Message {
             shown(path),
             download_error(error)
         )),
-        Event::RetryingDownloads {
-            files,
-            round,
-            rounds,
-        } => Warning(format!(
-            "retrying failed downloads: {files} (round {round} of {rounds})"
-        )),
         Event::Downloaded { bytes, time } => status(done(
             "Downloaded",
             format!("{} in {}", BinaryBytes(*bytes), duration(*time)),

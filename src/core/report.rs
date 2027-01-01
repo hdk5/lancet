@@ -93,12 +93,6 @@ pub enum Event<'a> {
         attempt: usize,
         error: &'a DownloadError,
     },
-    /// The `files` files that failed are tried again, in round `round` of `rounds`.
-    RetryingDownloads {
-        files: usize,
-        round: usize,
-        rounds: usize,
-    },
     /// All downloads are done. `bytes` came from the server, leaving out what was found in place;
     /// `time` includes checking that. Not reported if nothing came.
     Downloaded {
